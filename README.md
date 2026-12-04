@@ -1,5 +1,8 @@
 # MonaPDFsa
 
+[![CI](https://github.com/partrita/MonaPDFsa/actions/workflows/ci.yml/badge.svg)](https://github.com/partrita/MonaPDFsa/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/partrita/MonaPDFsa?display_name=tag)](https://github.com/partrita/MonaPDFsa/releases)
+
 > Only PDF Editor that I need, and it's free!
 
 A high-performance, cross-platform desktop PDF viewer, mosaic/blackout redaction tool, and visual drag-and-drop PDF page organizer built with Rust's Tauri v2 and React + TypeScript + Tailwind CSS.
