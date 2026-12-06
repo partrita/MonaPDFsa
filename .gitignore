@@ -41,6 +41,5 @@ pnpm-debug.log*
 
 .claude/
 .agents/
-.claude/
 skills-lock.json
-examples/
+examples/*_redacted.pdf

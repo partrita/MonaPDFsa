@@ -98,17 +98,16 @@ fn main() {
     doc.objects.insert(catalog_id, Object::Dictionary(catalog_dict));
     doc.trailer.set("Root", Object::Reference(catalog_id));
 
-    let out_paths = [
-        "examples/sample_document.pdf",
-        "../../examples/sample_document.pdf",
-    ];
+    let out_path = if Path::new("../../Cargo.toml").exists() && !Path::new("src-tauri").exists() {
+        "../../examples/sample_document.pdf"
+    } else {
+        "examples/sample_document.pdf"
+    };
 
-    for path in &out_paths {
-        if let Some(parent) = Path::new(path).parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if doc.save(path).is_ok() {
-            println!("✅ MonaPDFsa 샘플 문서 생성 성공: {}", path);
-        }
+    if let Some(parent) = Path::new(out_path).parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if doc.save(out_path).is_ok() {
+        println!("Generated sample PDF: {}", out_path);
     }
 }
