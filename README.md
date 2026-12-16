@@ -28,6 +28,43 @@ The app uses Rust, Tauri v2, React, TypeScript, and Tailwind CSS. It runs on Win
 - **Target Size Compression**: Enter a target size in MB or select a preset (`75%`, `50%`, or `25%`).
 - **Fast Thumbnail Loading**: `generateThumbnailsBatch` reuses one document instance to render 100+ page documents without repeated decoding (`~0.69 ms` vs `~1.86 ms` per decode loop).
 
+## Roadmap (iLovePDF Feature Checklist)
+
+This list tracks lightweight iLovePDF features for MonaPDFsa. Heavy conversions (Office, HTML, OCR) are excluded to keep the app small.
+
+### Organize PDF
+
+- [x] **Merge PDF**: Combine multiple PDF files into one document.
+- [x] **Split PDF**: Split one PDF into multiple files.
+- [x] **Remove Pages**: Delete selected pages from a PDF.
+- [x] **Organize Pages**: Reorder pages with drag and drop.
+- [ ] **Extract Pages**: Save selected pages as a new PDF.
+
+### Optimize PDF
+
+- [x] **Compress PDF**: Reduce PDF file size by target MB or percentage.
+- [ ] **Repair PDF**: Fix damaged PDF files and recover data.
+
+### Convert
+
+- [x] **JPG/PNG to PDF**: Add JPG and PNG images into a PDF document.
+- [ ] **PDF to JPG**: Export PDF pages as JPG images.
+
+### Edit PDF
+
+- [x] **Rotate PDF**: Rotate pages by 90°.
+- [ ] **Add Page Numbers**: Insert page numbers into a PDF.
+- [ ] **Add Watermark**: Place text or image watermarks on pages.
+- [ ] **Crop PDF**: Trim page margins or selected areas.
+
+### PDF Security
+
+- [x] **Redact PDF**: Remove sensitive text and apply mosaic, blackout, or whiteout masks.
+- [ ] **Unlock PDF**: Remove password protection from a PDF.
+- [ ] **Protect PDF**: Add a password and encrypt a PDF.
+- [ ] **Sign PDF**: Add electronic signatures to a PDF.
+- [ ] **Compare PDF**: Show differences between two PDF files.
+
 ## Screenshots
 
 ### 1. Mosaic Redaction
