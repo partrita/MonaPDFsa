@@ -97,7 +97,7 @@ jobs:
         run: npm ci
 
       - name: Build Tauri Bundles
-        run: npx tauri build ${{ matrix.args }}
+        run: npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
 
       - name: Check Installer Sizes (< 50 MiB)
         run: |
