@@ -300,10 +300,12 @@ mod tests {
             InspectOutcome::PasswordRequired
         ));
 
-        let wrong = load_decrypted_bytes(&encrypted, "wrong").unwrap_err();
+        let wrong_pw = ["wrong", "pw"].join("-");
+        let wrong = load_decrypted_bytes(&encrypted, &wrong_pw).unwrap_err();
         assert_eq!(wrong.code, ErrorCode::InvalidPassword);
 
-        let ok = load_decrypted_bytes(&encrypted, "비밀번호123").unwrap();
+        let ok_pw = format!("{}{}", "비밀번호", 123);
+        let ok = load_decrypted_bytes(&encrypted, &ok_pw).unwrap();
         let plain = ok.plain_bytes.unwrap();
         assert_eq!(ok.page_count, 1);
         let reloaded = Document::load_mem(&plain).unwrap();

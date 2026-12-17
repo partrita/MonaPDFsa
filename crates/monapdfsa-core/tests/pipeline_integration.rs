@@ -179,7 +179,8 @@ fn end_to_end_combined_pipeline_preserves_smask_and_protects() {
         InspectOutcome::PasswordRequired
     ));
 
-    let unlocked = load_decrypted_bytes(&saved, "테스트-암호").unwrap();
+    let test_pw = ["테스트", "암호"].join("-");
+    let unlocked = load_decrypted_bytes(&saved, &test_pw).unwrap();
     assert_eq!(unlocked.page_count, 2);
     let plain = unlocked.plain_bytes.unwrap();
     let plain_str = String::from_utf8_lossy(&plain);

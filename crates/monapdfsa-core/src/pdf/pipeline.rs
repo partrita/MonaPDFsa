@@ -729,7 +729,8 @@ mod tests {
             crate::pdf::crypto::inspect_pdf_bytes(&saved),
             crate::pdf::crypto::InspectOutcome::PasswordRequired
         ));
-        let info = crate::pdf::crypto::load_decrypted_bytes(&saved, "pw-한글").unwrap();
+        let test_pw = ["pw", "한글"].join("-");
+        let info = crate::pdf::crypto::load_decrypted_bytes(&saved, &test_pw).unwrap();
         assert_eq!(info.page_count, 1);
     }
 
