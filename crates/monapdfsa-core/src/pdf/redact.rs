@@ -1,12 +1,12 @@
 use base64::prelude::*;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use image::GenericImageView;
 use lopdf::content::Content;
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, HashSet};
+
+use crate::pdf::image_import::{embed_image_xobject, zlib_compress};
+use crate::pdf::merge::read_page_box;
 
 /// 프론트엔드에서 전달되는 고해상도 변환(Flattening) 가림 페이지 정보
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,18 +42,7 @@ pub struct RedactionRegion {
     pub image_data: Option<String>,
 }
 
-/// 바이트 데이터를 zlib(FlateDecode)로 압축하여 PDF 스트림에 넣을 수 있게 변환합니다.
-fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(data)
-        .map_err(|e| format!("zlib 압축 실패: {}", e))?;
-    encoder
-        .finish()
-        .map_err(|e| format!("zlib 인코딩 완료 실패: {}", e))
-}
-
-/// Base64 Data URL 또는 일반 Base64 문자열에서 순수 바이너리 바이트를 디코딩합니다.
+/// Decode raw binary bytes from a Base64 Data URL or plain Base64 string.
 fn decode_base64_data(data_url: &str) -> Result<Vec<u8>, String> {
     let b64_str = if let Some(pos) = data_url.find(',') {
         &data_url[pos + 1..]
@@ -62,7 +51,7 @@ fn decode_base64_data(data_url: &str) -> Result<Vec<u8>, String> {
     };
     BASE64_STANDARD
         .decode(b64_str.trim())
-        .map_err(|e| format!("Base64 이미지 디코딩 실패: {}", e))
+        .map_err(|e| format!("Base64 image decode failed: {}", e))
 }
 
 /// 단일 페이지를 300 DPI 고해상도 래스터 이미지로 완전히 교체합니다.
@@ -195,8 +184,8 @@ fn process_page_flattening(
     Ok(())
 }
 
-/// PDF 페이지 트리를 탐색하여 부모 노드로부터 상속된 유효한 /Resources 사전을 추출합니다.
-fn resolve_page_resources(doc: &Document, mut node: ObjectId) -> Option<Dictionary> {
+/// Resolve inherited `/Resources` dictionary from parent nodes.
+pub(crate) fn resolve_page_resources(doc: &Document, mut node: ObjectId) -> Option<Dictionary> {
     let mut seen = std::collections::HashSet::new();
     loop {
         if !seen.insert(node) {
@@ -223,74 +212,120 @@ fn resolve_page_resources(doc: &Document, mut node: ObjectId) -> Option<Dictiona
     }
 }
 
-/// 페이지 리소스에 새 XObject를 등록합니다.
-fn add_xobjects_to_page_resources(
+/// Merge key-value entries into a named sub-dictionary (`/XObject` or `/ExtGState`) of a page's `/Resources`.
+fn merge_resource_subdict(
     doc: &mut Document,
     page_id: ObjectId,
-    xobj_additions: &[(String, ObjectId)],
+    subdict_key: &[u8],
+    additions: &[(String, ObjectId)],
 ) {
-    if xobj_additions.is_empty() {
+    if additions.is_empty() {
         return;
     }
 
-    let resources_ref = if let Ok(page_dict) = doc.get_object(page_id).and_then(Object::as_dict) {
-        match page_dict.get(b"Resources") {
-            Ok(Object::Reference(id)) => Some(*id),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let resources_ref = doc
+        .get_object(page_id)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Resources").ok())
+        .and_then(|o| o.as_reference().ok());
 
     if let Some(res_id) = resources_ref {
-        if let Ok(res_obj) = doc.get_object_mut(res_id) {
-            if let Ok(res_dict) = res_obj.as_dict_mut() {
-                let mut xobjects = res_dict
-                    .get(b"XObject")
-                    .and_then(Object::as_dict)
-                    .cloned()
-                    .unwrap_or_default();
-                for (name, id) in xobj_additions {
-                    xobjects.set(name.as_bytes().to_vec(), Object::Reference(*id));
+        let sub_ref = doc
+            .get_object(res_id)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(subdict_key).ok())
+            .and_then(|o| o.as_reference().ok());
+
+        if let Some(sub_id) = sub_ref {
+            if let Ok(Object::Dictionary(sub_dict)) = doc.get_object_mut(sub_id) {
+                for (name, id) in additions {
+                    sub_dict.set(name.as_bytes().to_vec(), Object::Reference(*id));
                 }
-                res_dict.set("XObject", Object::Dictionary(xobjects));
                 return;
             }
+        }
+
+        if let Ok(Object::Dictionary(res_dict)) = doc.get_object_mut(res_id) {
+            let mut sub_dict = res_dict
+                .get(subdict_key)
+                .and_then(Object::as_dict)
+                .cloned()
+                .unwrap_or_default();
+            for (name, id) in additions {
+                sub_dict.set(name.as_bytes().to_vec(), Object::Reference(*id));
+            }
+            res_dict.set(subdict_key.to_vec(), Object::Dictionary(sub_dict));
+            return;
         }
     }
 
     let inherited_resources = resolve_page_resources(doc, page_id);
 
-    if let Ok(page_obj) = doc.get_object_mut(page_id) {
-        if let Ok(page_dict) = page_obj.as_dict_mut() {
-            let mut resources = match page_dict.get_mut(b"Resources") {
-                Ok(Object::Dictionary(ref mut d)) => {
-                    let mut xobjects = d
-                        .get(b"XObject")
-                        .and_then(Object::as_dict)
-                        .cloned()
-                        .unwrap_or_default();
-                    for (name, id) in xobj_additions {
-                        xobjects.set(name.as_bytes().to_vec(), Object::Reference(*id));
-                    }
-                    d.set("XObject", Object::Dictionary(xobjects));
-                    return;
-                }
-                _ => inherited_resources.unwrap_or_default(),
-            };
+    let sub_ref = doc
+        .get_object(page_id)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Resources").ok())
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|r| r.get(subdict_key).ok())
+        .and_then(|o| o.as_reference().ok());
 
-            let mut xobjects = resources
-                .get(b"XObject")
+    if let Some(sub_id) = sub_ref {
+        if let Ok(Object::Dictionary(sub_dict)) = doc.get_object_mut(sub_id) {
+            for (name, id) in additions {
+                sub_dict.set(name.as_bytes().to_vec(), Object::Reference(*id));
+            }
+            return;
+        }
+    }
+
+    if let Ok(Object::Dictionary(page_dict)) = doc.get_object_mut(page_id) {
+        if let Ok(Object::Dictionary(ref mut res_dict)) = page_dict.get_mut(b"Resources") {
+            let mut sub_dict = res_dict
+                .get(subdict_key)
                 .and_then(Object::as_dict)
                 .cloned()
                 .unwrap_or_default();
-            for (name, id) in xobj_additions {
-                xobjects.set(name.as_bytes().to_vec(), Object::Reference(*id));
+            for (name, id) in additions {
+                sub_dict.set(name.as_bytes().to_vec(), Object::Reference(*id));
             }
-            resources.set("XObject", Object::Dictionary(xobjects));
-            page_dict.set("Resources", Object::Dictionary(resources));
+            res_dict.set(subdict_key.to_vec(), Object::Dictionary(sub_dict));
+            return;
         }
+
+        let mut resources = inherited_resources.unwrap_or_default();
+        let mut sub_dict = resources
+            .get(subdict_key)
+            .and_then(Object::as_dict)
+            .cloned()
+            .unwrap_or_default();
+        for (name, id) in additions {
+            sub_dict.set(name.as_bytes().to_vec(), Object::Reference(*id));
+        }
+        resources.set(subdict_key.to_vec(), Object::Dictionary(sub_dict));
+        page_dict.set("Resources", Object::Dictionary(resources));
     }
+}
+
+/// Add XObject references to a page's `/Resources` dictionary without clobbering indirect entries.
+pub(crate) fn add_xobjects_to_page_resources(
+    doc: &mut Document,
+    page_id: ObjectId,
+    xobj_additions: &[(String, ObjectId)],
+) {
+    merge_resource_subdict(doc, page_id, b"XObject", xobj_additions);
+}
+
+/// Add ExtGState references to a page's `/Resources` dictionary without clobbering indirect entries.
+#[allow(dead_code)]
+pub(crate) fn add_ext_gstate_to_page_resources(
+    doc: &mut Document,
+    page_id: ObjectId,
+    gstate_additions: &[(String, ObjectId)],
+) {
+    merge_resource_subdict(doc, page_id, b"ExtGState", gstate_additions);
 }
 
 /// 텍스트 세그먼트 좌표와 추정 폭이 가림 영역과 겹치는지 정확히 검사합니다.
@@ -742,5 +777,165 @@ pub fn apply_redactions(
     redactions: &[RedactionRegion],
 ) -> Result<String, String> {
     apply_redactions_hybrid(input_path, output_path, &[], redactions)
+}
+
+/// Remove `/AcroForm` `/Fields` entries linked to `flattened_page_id` or `removed_annot_ids`.
+fn strip_acroform_fields_for_page(
+    doc: &mut Document,
+    flattened_page_id: ObjectId,
+    removed_annot_ids: &HashSet<ObjectId>,
+) {
+    let root_id = match doc.trailer.get(b"Root").and_then(Object::as_reference) {
+        Ok(id) => id,
+        Err(_) => return,
+    };
+
+    let acro_ref = doc
+        .get_object(root_id)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"AcroForm").ok())
+        .and_then(|o| o.as_reference().ok());
+
+    let mut fields_to_keep: Option<Vec<Object>> = None;
+    let fields_arr_opt = if let Some(acro_id) = acro_ref {
+        doc.get_object(acro_id)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"Fields").ok())
+            .and_then(|o| o.as_array().ok())
+            .cloned()
+    } else {
+        doc.get_object(root_id)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"AcroForm").ok())
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"Fields").ok())
+            .and_then(|o| o.as_array().ok())
+            .cloned()
+    };
+
+    if let Some(fields_arr) = fields_arr_opt {
+        let mut kept = Vec::with_capacity(fields_arr.len());
+        for item in fields_arr {
+            let mut drop_field = false;
+            if let Object::Reference(fid) = item {
+                if removed_annot_ids.contains(&fid) {
+                    drop_field = true;
+                } else if let Ok(Object::Dictionary(fdict)) = doc.get_object(fid) {
+                    if let Ok(Object::Reference(pid)) = fdict.get(b"P") {
+                        if *pid == flattened_page_id {
+                            drop_field = true;
+                        }
+                    }
+                }
+            }
+            if !drop_field {
+                kept.push(item);
+            }
+        }
+        fields_to_keep = Some(kept);
+    }
+
+    if let Some(kept) = fields_to_keep {
+        if let Some(acro_id) = acro_ref {
+            if let Ok(Object::Dictionary(acro_dict)) = doc.get_object_mut(acro_id) {
+                acro_dict.set("Fields", Object::Array(kept));
+            }
+        } else if let Ok(Object::Dictionary(catalog)) = doc.get_object_mut(root_id) {
+            if let Ok(Object::Dictionary(ref mut acro_dict)) = catalog.get_mut(b"AcroForm") {
+                acro_dict.set("Fields", Object::Array(kept));
+            }
+        }
+    }
+}
+
+/// Flatten redacted pages in the export pipeline across each page's `page.view` box,
+/// stripping `/Annots`, `/Thumb`, `/PieceInfo`, page-linked `/AcroForm` fields, `/StructTreeRoot`, and `/MarkInfo`.
+pub fn apply_pipeline_redactions(
+    doc: &mut Document,
+    flattened_pages: &[(u32, &[u8])],
+) -> Result<(), String> {
+    if flattened_pages.is_empty() {
+        return Ok(());
+    }
+
+    let pages = doc.get_pages();
+    for &(page_num, img_bytes) in flattened_pages {
+        let Some(&page_id) = pages.get(&page_num) else {
+            continue;
+        };
+
+        let (img_obj_id, _, _) = embed_image_xobject(doc, img_bytes)?;
+
+        // Render target box matches PDF.js `page.view` (`/CropBox` if present, else `/MediaBox`).
+        let [vx0, vy0, vx1, vy1] = read_page_box(doc, page_id, b"CropBox")
+            .or_else(|| read_page_box(doc, page_id, b"MediaBox"))
+            .unwrap_or([0.0, 0.0, 595.0, 842.0]);
+        let vw = (vx1 - vx0).max(1.0);
+        let vh = (vy1 - vy0).max(1.0);
+
+        let res_name = format!("MonaFlatten_{}", page_num);
+        let draw_content = format!(
+            "q\n{:.3} 0 0 {:.3} {:.3} {:.3} cm\n/{} Do\nQ\n",
+            vw, vh, vx0, vy0, res_name
+        );
+        let compressed_draw = zlib_compress(draw_content.as_bytes())?;
+        let new_content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Filter" => "FlateDecode",
+            },
+            compressed_draw,
+        )));
+
+        let mut old_content_ids: Vec<ObjectId> = Vec::new();
+        let mut removed_annot_ids: HashSet<ObjectId> = HashSet::new();
+
+        if let Ok(Object::Dictionary(page_dict)) = doc.get_object(page_id) {
+            match page_dict.get(b"Contents") {
+                Ok(Object::Reference(id)) => old_content_ids.push(*id),
+                Ok(Object::Array(arr)) => {
+                    for obj in arr {
+                        if let Object::Reference(id) = obj {
+                            old_content_ids.push(*id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Ok(annots_arr) = page_dict.get_deref(b"Annots", doc).and_then(Object::as_array) {
+                for obj in annots_arr {
+                    if let Object::Reference(aid) = obj {
+                        removed_annot_ids.insert(*aid);
+                    }
+                }
+            }
+        }
+
+        if let Ok(Object::Dictionary(page_dict)) = doc.get_object_mut(page_id) {
+            page_dict.set("Contents", Object::Reference(new_content_id));
+            let mut xobjects = Dictionary::new();
+            xobjects.set(res_name.as_bytes().to_vec(), Object::Reference(img_obj_id));
+            let mut resources = Dictionary::new();
+            resources.set("XObject", Object::Dictionary(xobjects));
+            page_dict.set("Resources", Object::Dictionary(resources));
+
+            // Strip all annotation, thumbnail, and private piece-info leak paths.
+            page_dict.remove(b"Annots");
+            page_dict.remove(b"Thumb");
+            page_dict.remove(b"PieceInfo");
+        }
+
+        for cid in old_content_ids {
+            doc.objects.remove(&cid);
+        }
+
+        strip_acroform_fields_for_page(doc, page_id, &removed_annot_ids);
+    }
+
+    crate::pdf::compress::strip_logical_structure(doc);
+    doc.prune_objects();
+    Ok(())
 }
 

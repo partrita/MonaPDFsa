@@ -80,7 +80,7 @@ fn has_predictor(dict: &Dictionary) -> bool {
 ///
 /// Rendering, text search, and selection do not use this tree. The page
 /// content and the text operators stay intact. Accessibility tags are lost.
-fn strip_logical_structure(doc: &mut Document) -> bool {
+pub(crate) fn strip_logical_structure(doc: &mut Document) -> bool {
     let Some(root_id) = doc
         .trailer
         .get(b"Root")
@@ -105,6 +105,180 @@ fn strip_logical_structure(doc: &mut Document) -> bool {
 /// Compress a single PDF file to `output_path`.
 pub fn compress_pdf(input_path: &str, opts: &CompressionOptions) -> Result<CompressionResult, String> {
     compress_pdf_with_redactions(input_path, opts, &[], &[])
+}
+
+/// Compress an open `lopdf::Document` in memory, skipping `/SMask` streams and avoiding image growth.
+pub fn compress_document_in_place(
+    doc: &mut Document,
+    rule: &crate::pdf::pipeline::CompressRule,
+) -> Result<crate::pdf::pipeline::CompressionStats, String> {
+    let structure_stripped = rule.level > 0 && strip_logical_structure(doc);
+    let image_count = if rule.level > 0 {
+        compress_images_in_memory(doc, rule.level)
+    } else {
+        0
+    };
+    doc.prune_objects();
+    doc.compress();
+    Ok(crate::pdf::pipeline::CompressionStats {
+        image_count,
+        structure_stripped,
+    })
+}
+
+/// Optimize eligible images inside `doc` in memory, keeping original bytes if re-encoding is larger.
+fn compress_images_in_memory(doc: &mut Document, level: u8) -> usize {
+    let (max_dim, jpeg_q) = level_params(level);
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut masked_ids: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
+    let mut images: Vec<ImageInfo> = Vec::new();
+
+    fn collect_mask_refs(obj: &Object, out: &mut std::collections::HashSet<ObjectId>) {
+        match obj {
+            Object::Reference(id) => {
+                out.insert(*id);
+            }
+            Object::Array(items) => {
+                for item in items {
+                    collect_mask_refs(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (&id, obj) in &doc.objects {
+        if let Object::Stream(ref stream) = obj {
+            let is_image = stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                .is_some_and(|name| name == b"Image");
+
+            if !is_image {
+                continue;
+            }
+
+            for key in [b"SMask".as_slice(), b"Mask"] {
+                if let Ok(mask) = stream.dict.get(key) {
+                    collect_mask_refs(mask, &mut masked_ids);
+                }
+            }
+
+            if !seen_ids.insert(id) {
+                continue;
+            }
+
+            let get_int = |key: &[u8]| {
+                stream
+                    .dict
+                    .get(key)
+                    .ok()
+                    .and_then(|o| match o {
+                        Object::Integer(i) => Some(*i),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            };
+            let width = get_int(b"Width");
+            let height = get_int(b"Height");
+
+            let filters: Vec<String> = stream
+                .filters()
+                .ok()
+                .map(|vec| {
+                    vec.into_iter()
+                        .filter_map(|bytes| String::from_utf8(bytes.to_vec()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let is_dct = filters.iter().any(|name| name == "DCTDecode" || name == "DCT");
+            let color_model = stream
+                .dict
+                .get(b"ColorSpace")
+                .ok()
+                .and_then(|o| resolve_color_space(doc, o));
+
+            let bits = stream
+                .dict
+                .get(b"BitsPerComponent")
+                .ok()
+                .and_then(|o| o.as_i64().ok())
+                .unwrap_or(8);
+
+            let image_mask = stream
+                .dict
+                .get(b"ImageMask")
+                .ok()
+                .and_then(|o| o.as_bool().ok())
+                .unwrap_or(false);
+
+            let has_mask = image_mask
+                || stream.dict.get(b"SMask").is_ok()
+                || stream.dict.get(b"Mask").is_ok();
+
+            let skip = has_mask
+                || (!is_dct
+                    && (color_model.is_none() || bits != 8 || has_predictor(&stream.dict)));
+
+            images.push(ImageInfo {
+                id,
+                width,
+                height,
+                color_model,
+                filters,
+                content: stream.content.clone(),
+                skip,
+            });
+        }
+    }
+
+    for img in &mut images {
+        if masked_ids.contains(&img.id) {
+            img.skip = true;
+        }
+    }
+
+    let mut image_count = 0usize;
+    for img in &images {
+        if img.skip {
+            continue;
+        }
+
+        let stream_data = ImageStreamData {
+            width: img.width,
+            height: img.height,
+            color_model: img.color_model,
+            filters: &img.filters,
+            content: &img.content,
+        };
+
+        let Ok(rgb) = decode_to_rgb(&stream_data) else {
+            continue;
+        };
+
+        let Ok((tw, th, jpeg)) = optimize_image(&rgb, max_dim, jpeg_q) else {
+            continue;
+        };
+
+        if jpeg.len() < img.content.len() {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"XObject".to_vec()));
+            dict.set("Subtype", Object::Name(b"Image".to_vec()));
+            dict.set("Width", tw as i64);
+            dict.set("Height", th as i64);
+            dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+            dict.set("BitsPerComponent", 8);
+            dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+
+            doc.set_object(img.id, Object::Stream(Stream::new(dict, jpeg)));
+            image_count += 1;
+        }
+    }
+
+    image_count
 }
 
 /// Compress a PDF file with optional redactions applied first.

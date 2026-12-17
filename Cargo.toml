@@ -4,3 +4,9 @@ members = [
     "src-tauri",
 ]
 resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+codegen-units = 1

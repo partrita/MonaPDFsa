@@ -1,5 +1,12 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import {
+  pdfPointsToMediaBoxRect,
+  mediaBoxRectToPdfPoints,
+  projectMediaBoxRectToVisibleBox,
+} from '../src/utils/coordMath.ts';
+import { packFramedBinaryPayload } from '../src/utils/exportPlanBuilder.ts';
+import { parsePageRanges } from '../src/utils/pageRanges.ts';
 
 describe('MonaPDFsa Unit & Integration Tests', () => {
   // 1. 바이트 포맷팅 유틸리티 테스트
@@ -352,6 +359,94 @@ describe('MonaPDFsa Unit & Integration Tests', () => {
       assert.equal(rustRedactions[0].height, 30);
       assert.equal(rustRedactions[0].style, 'mosaic');
       assert.equal(rustRedactions[0].image_data, 'data:image/png;base64,sample123');
+    });
+  });
+
+  // 8. Wave 1 TypeScript 순수 유틸리티 검증 (coordMath & exportPlanBuilder)
+  describe('Wave 1 Pure Logic Utilities', () => {
+    test('pdfPointsToMediaBoxRect / mediaBoxRectToPdfPoints 비영점 MediaBox 왕복 변환', () => {
+      const mediaBox = [10, 20, 605, 862]; // width = 595, height = 842
+      const rect = pdfPointsToMediaBoxRect([69.5, 693.6], [367.0, 777.8], mediaBox);
+      assert.equal(Math.round(rect.x * 100) / 100, 0.1);
+      assert.equal(Math.round(rect.y * 100) / 100, 0.1);
+      assert.equal(Math.round(rect.width * 100) / 100, 0.5);
+      assert.equal(Math.round(rect.height * 100) / 100, 0.1);
+
+      const [x0, y0, x1, y1] = mediaBoxRectToPdfPoints(rect, mediaBox);
+      assert.equal(Math.round(x0 * 10) / 10, 69.5);
+      assert.equal(Math.round(y0 * 10) / 10, 693.6);
+      assert.equal(Math.round(x1 * 10) / 10, 367.0);
+      assert.equal(Math.round(y1 * 10) / 10, 777.8);
+    });
+
+    test('projectMediaBoxRectToVisibleBox 4방향 회전 및 CropBox 클리핑', () => {
+      const sig = { x: 0.2, y: 0.1, width: 0.4, height: 0.2 };
+      const r0 = projectMediaBoxRectToVisibleBox(sig, undefined, 0);
+      assert.ok(r0);
+      assert.equal(Math.round(r0.x * 10) / 10, 0.2);
+      assert.equal(Math.round(r0.y * 10) / 10, 0.1);
+      assert.equal(Math.round(r0.width * 10) / 10, 0.4);
+      assert.equal(Math.round(r0.height * 10) / 10, 0.2);
+
+      const r90 = projectMediaBoxRectToVisibleBox(sig, undefined, 90);
+      assert.ok(r90);
+      assert.equal(Math.round(r90.x * 10) / 10, 0.7);
+      assert.equal(Math.round(r90.y * 10) / 10, 0.2);
+
+      const r180 = projectMediaBoxRectToVisibleBox(sig, undefined, 180);
+      assert.ok(r180);
+      assert.equal(Math.round(r180.x * 10) / 10, 0.4);
+      assert.equal(Math.round(r180.y * 10) / 10, 0.7);
+
+      const r270 = projectMediaBoxRectToVisibleBox(sig, undefined, 270);
+      assert.ok(r270);
+      assert.equal(Math.round(r270.x * 10) / 10, 0.1);
+      assert.equal(Math.round(r270.y * 10) / 10, 0.4);
+
+      const clippedOut = projectMediaBoxRectToVisibleBox(
+        { x: 0.0, y: 0.0, width: 0.1, height: 0.1 },
+        { x: 0.5, y: 0.5, width: 0.5, height: 0.5 },
+        0
+      );
+      assert.equal(clippedOut, null);
+    });
+
+    test('packFramedBinaryPayload 헤더 프레이밍 및 assetId 중복 제거', () => {
+      const a1 = new Uint8Array([1, 2, 3]);
+      const a2 = new Uint8Array([4, 5]);
+      const { payload, manifest } = packFramedBinaryPayload(
+        (assets) => ({ plan: { assets }, outputPath: 'out.pdf' }),
+        [
+          { assetId: 'img1', bytes: a1, format: 'jpeg' },
+          { assetId: 'img1', bytes: a1, format: 'jpeg' },
+          { assetId: 'img2', bytes: a2, format: 'png' },
+        ]
+      );
+
+      assert.equal(manifest.length, 2);
+      assert.equal(manifest[0].byteOffset, 0);
+      assert.equal(manifest[0].byteLength, 3);
+      assert.equal(manifest[1].byteOffset, 3);
+      assert.equal(manifest[1].byteLength, 2);
+
+      const view = new DataView(payload.buffer);
+      const jsonLen = view.getUint32(0, true);
+      const header = JSON.parse(
+        new TextDecoder().decode(payload.slice(4, 4 + jsonLen))
+      );
+      assert.equal(header.outputPath, 'out.pdf');
+      assert.deepEqual(
+        Array.from(payload.slice(4 + jsonLen)),
+        [1, 2, 3, 4, 5]
+      );
+    });
+
+    test('parsePageRanges 빈 입력, 오름차순, 중복 제거 및 역순/범위 초과 거부', () => {
+      assert.deepEqual(parsePageRanges('', 4), { pages: [1, 2, 3, 4] });
+      assert.deepEqual(parsePageRanges('3-4, 1, 3', 5), { pages: [1, 3, 4] });
+      assert.ok(parsePageRanges('5-3', 10).error);
+      assert.ok(parsePageRanges('11', 10).error);
+      assert.ok(parsePageRanges('0', 10).error);
     });
   });
 });

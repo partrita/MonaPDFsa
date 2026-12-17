@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  FolderOpen,
   Save,
   XCircle,
   ZoomIn,
@@ -13,7 +13,18 @@ import {
   PanelRight,
   Sparkles,
   Gauge,
-
+  Undo2,
+  Redo2,
+  Wrench,
+  Lock,
+  KeyRound,
+  ChevronDown,
+  Crop,
+  PenTool,
+  Stamp,
+  Hash,
+  FileImage,
+  FileDiff,
 } from 'lucide-react';
 import { RedactionMode } from '../types';
 
@@ -22,6 +33,21 @@ interface ToolbarProps {
   onSaveFile: () => void;
   onCompressFile: () => void;
   onCloseFile?: () => void;
+  onProtect: () => void;
+  onUnlockFile: () => void;
+  onRepairFile: () => void;
+  onOpenWatermark: () => void;
+  onOpenPageNumbers: () => void;
+  onOpenSignature: () => void;
+  onOpenExportJpg: () => void;
+  onOpenCompare: () => void;
+  protectActive: boolean;
+  watermarkActive: boolean;
+  pageNumbersActive: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
   currentPage: number;
   totalPages: number;
   onPageChange: (page: number) => void;
@@ -41,10 +67,25 @@ interface ToolbarProps {
 }
 
 export const Toolbar: React.FC<ToolbarProps> = ({
-  onOpenFile,
+  onOpenFile: _onOpenFile,
   onSaveFile,
   onCompressFile,
   onCloseFile,
+  onProtect,
+  onUnlockFile,
+  onRepairFile,
+  onOpenWatermark,
+  onOpenPageNumbers,
+  onOpenSignature,
+  onOpenExportJpg,
+  onOpenCompare,
+  protectActive,
+  watermarkActive,
+  pageNumbersActive,
+  onUndo,
+  onRedo,
+  canUndo,
+  canRedo,
   currentPage,
   totalPages,
   onPageChange,
@@ -62,19 +103,47 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   isSaving,
   hasDocument,
 }) => {
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsBtnRef = useRef<HTMLButtonElement>(null);
+  const [popupPos, setPopupPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+
+  useEffect(() => {
+    if (!toolsOpen || !toolsBtnRef.current) return;
+    const rect = toolsBtnRef.current.getBoundingClientRect();
+    setPopupPos({
+      top: rect.bottom + 6,
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 360)),
+    });
+  }, [toolsOpen]);
+
+  const menuItem = (
+    label: string,
+    desc: string,
+    icon: React.ReactNode,
+    action: () => void,
+    badge?: boolean
+  ) => (
+    <button
+      key={label}
+      onClick={() => {
+        setToolsOpen(false);
+        action();
+      }}
+      className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded-lg text-left hover:bg-gray-100 dark:hover:bg-gray-800/80 text-gray-800 dark:text-gray-200 transition-colors"
+    >
+      <span className="mt-0.5 text-gray-500 dark:text-gray-400 shrink-0">{icon}</span>
+      <span className="flex-1 min-w-0">
+        <span className="block text-xs font-medium leading-tight">{label}</span>
+        <span className="block text-[10px] text-gray-500 dark:text-gray-400 mt-0.5 truncate">{desc}</span>
+      </span>
+      {badge && <span className="w-2 h-2 rounded-full bg-pine-500 mt-1 shrink-0" />}
+    </button>
+  );
+
   return (
     <div className="h-[52px] bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 px-4 flex items-center justify-between gap-2 overflow-x-auto text-xs shrink-0 select-none shadow-sm">
       {/* File Operations */}
       <div className="flex items-center gap-2 shrink-0">
-        {/*<button
-          onClick={onOpenFile}
-          className="flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-medium shadow-sm shadow-sky-600/20 transition active:scale-95 shrink-0 whitespace-nowrap"
-          title="새로운 PDF 열기"
-        >
-          <FolderOpen className="w-4 h-4 shrink-0" />
-          <span className="hidden md:inline">PDF 열기</span>
-        </button>*/}
-
         <button
           onClick={onSaveFile}
           disabled={!hasDocument || isSaving}
@@ -105,18 +174,75 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </button>
         )}
 
+        <div className="relative shrink-0">
+          <button
+            ref={toolsBtnRef}
+            onClick={() => setToolsOpen((v) => !v)}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-200 font-medium whitespace-nowrap"
+            title="보안, 편집 및 최적화 도구"
+          >
+            <Wrench className="w-4 h-4" />
+            <span className="hidden md:inline">도구</span>
+            <ChevronDown className="w-3 h-3" />
+          </button>
+          {toolsOpen &&
+            createPortal(
+              <>
+                <div className="fixed inset-0 z-[9998]" onClick={() => setToolsOpen(false)} />
+                <div
+                  style={{ top: popupPos.top, left: popupPos.left }}
+                  className="fixed z-[9999] w-[340px] max-w-[calc(100vw-16px)] rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-2xl p-2.5 space-y-2.5"
+                >
+                  <div>
+                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
+                      보안 및 복구
+                    </div>
+                    <div className="space-y-0.5">
+                      {menuItem('PDF 암호 설정', '저장 시 열기/권한 암호 적용', <Lock className="w-4 h-4" />, onProtect, protectActive)}
+                      {menuItem('손상된 PDF 복구', '구조 오류 검사 및 복구', <Wrench className="w-4 h-4" />, onRepairFile)}
+                    </div>
+                  </div>
+                  <div className="border-t border-gray-200 dark:border-gray-800 pt-2">
+                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
+                      편집 및 주석
+                    </div>
+                    <div className="space-y-0.5">
+                      {menuItem('워터마크 설정', '텍스트/이미지 워터마크 추가', <Stamp className="w-4 h-4" />, onOpenWatermark, watermarkActive)}
+                      {menuItem('페이지 번호 추가', '머리글/바닥글 번호 삽입', <Hash className="w-4 h-4" />, onOpenPageNumbers, pageNumbersActive)}
+                      {menuItem('시각적 서명 추가', '서명 이미지 배치', <PenTool className="w-4 h-4" />, onOpenSignature)}
+                    </div>
+                  </div>
+                  <div className="border-t border-gray-200 dark:border-gray-800 pt-2">
+                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
+                      최적화 및 내보내기
+                    </div>
+                    <div className="space-y-0.5">
+                      {menuItem('용량 최적화', '이미지 리샘플링 및 PDF 압축', <Gauge className="w-4 h-4" />, onCompressFile)}
+                      {menuItem('이미지로 내보내기 (JPG/PNG)', '페이지를 고화질 이미지로 저장', <FileImage className="w-4 h-4" />, onOpenExportJpg)}
+                      {menuItem('PDF 시각 비교', '두 PDF 문서의 시각적 차이 비교', <FileDiff className="w-4 h-4" />, onOpenCompare)}
+                    </div>
+                  </div>
+                </div>
+              </>,
+              document.body
+            )}
+        </div>
+
         <button
-          onClick={onCompressFile}
-          disabled={!hasDocument}
-          className={`flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 rounded-lg font-semibold transition active:scale-95 shrink-0 whitespace-nowrap ${
-            hasDocument
-              ? 'bg-iris-600 hover:bg-iris-700 text-white shadow-sm shadow-iris-600/20'
-              : 'bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 border border-gray-200 dark:border-gray-700 cursor-not-allowed'
-          }`}
-          title="PDF 이미지 압축으로 용량 최적화"
+          onClick={onUndo}
+          disabled={!canUndo}
+          className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30"
+          title="실행 취소 (Cmd/Ctrl+Z)"
         >
-          <Gauge className="w-4 h-4 shrink-0" />
-          <span className="hidden md:inline">용량 최적화</span>
+          <Undo2 className="w-4 h-4" />
+        </button>
+        <button
+          onClick={onRedo}
+          disabled={!canRedo}
+          className="p-1.5 rounded-lg text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-30"
+          title="다시 실행 (Cmd/Ctrl+Shift+Z)"
+        >
+          <Redo2 className="w-4 h-4" />
         </button>
       </div>
 
@@ -247,6 +373,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         >
           <Square className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden md:inline">화이트아웃</span>
+        </button>
+
+        <button
+          onClick={() => onModeChange('crop')}
+          className={`flex items-center gap-1.5 px-2 md:px-2.5 py-1 rounded-md transition shrink-0 whitespace-nowrap ${
+            mode === 'crop'
+              ? 'bg-amber-500 text-white font-bold shadow-sm'
+              : 'text-gray-700 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100 hover:bg-white/60 dark:hover:bg-gray-700/60'
+          }`}
+          title="여백 자르기 (CropBox)"
+        >
+          <Crop className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden md:inline">자르기</span>
         </button>
       </div>
 

@@ -34,14 +34,22 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Run Frontend Tests
-        run: npm test
+      - name: Run Frontend Build & Tests
+        run: npm run build
 
-      - name: Run Rust Core Tests
-        run: cargo test -p monapdfsa-core
+      - name: Run Rust Workspace Tests
+        run: cargo test --workspace
+
+      - name: Run Rust Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   publish-release:
     name: Publish Release (${{ matrix.name }})
@@ -88,14 +96,59 @@ jobs:
       - name: Install Frontend dependencies
         run: npm ci
 
-      - name: Build & Publish Release
+      - name: Build Tauri Bundles
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: "${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v__VERSION__' }}"
-          releaseName: "MonaPDFsa ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v__VERSION__' }}"
-          releaseBody: "Cross-platform desktop release for Windows (.exe/.msi), macOS (.dmg/.app), and Linux (.deb/.AppImage)."
-          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.draft == true }}
-          prerelease: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.prerelease == true }}
+          includeRelease: false
           args: ${{ matrix.args }}
+
+      - name: Check Installer Sizes (< 50 MiB)
+        run: |
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const MAX = 52428800;
+          const exts = [".dmg", ".deb", ".AppImage", ".exe", ".msi"];
+          const found = [];
+          function walk(dir) {
+            if (!fs.existsSync(dir)) return;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(p);
+              else if (p.includes(path.sep + "bundle" + path.sep) && exts.some((e) => p.endsWith(e))) {
+                found.push({ p, size: fs.statSync(p).size });
+              }
+            }
+          }
+          walk("target");
+          walk("src-tauri/target");
+          if (found.length === 0) throw new Error("No installer artifacts found");
+          for (const item of found) {
+            console.log(`${item.p}: ${item.size} bytes`);
+            if (item.size > MAX) throw new Error(`${item.p} exceeds 50 MiB (${item.size} bytes)`);
+          }
+          '
+
+      - name: Publish Release Artifacts
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: "${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}"
+          name: "MonaPDFsa ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}"
+          body: "Cross-platform desktop release for Windows (.exe/.msi), macOS (.dmg/.app), and Linux (.deb/.AppImage)."
+          draft: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.draft == true }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.prerelease == true }}
+          files: |
+            target/**/bundle/**/*.dmg
+            target/**/bundle/**/*.deb
+            target/**/bundle/**/*.AppImage
+            target/**/bundle/**/*.exe
+            target/**/bundle/**/*.msi
+            src-tauri/target/**/bundle/**/*.dmg
+            src-tauri/target/**/bundle/**/*.deb
+            src-tauri/target/**/bundle/**/*.AppImage
+            src-tauri/target/**/bundle/**/*.exe
+            src-tauri/target/**/bundle/**/*.msi

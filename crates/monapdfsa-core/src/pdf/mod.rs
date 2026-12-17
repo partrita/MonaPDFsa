@@ -1,16 +1,18 @@
 pub mod compress;
+pub mod crypto;
 pub mod image_import;
 pub mod image_optimizer;
 pub mod merge;
+pub mod overlay;
+pub mod pipeline;
 pub mod redact;
-pub mod split;
+pub mod repair;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lopdf::{dictionary, Document, Dictionary, Object, Stream};
     use std::fs;
-    use std::path::Path;
 
     /// 단위 테스트용 단일 페이지 더미 PDF를 메모리와 파일로 만드는 도우미 함수
     fn create_dummy_pdf(path: &str, text: &str) {
@@ -87,33 +89,7 @@ mod tests {
         let loaded_merged = Document::load(merged_pdf.to_str().unwrap()).unwrap();
         assert_eq!(loaded_merged.get_pages().len(), 2, "병합된 페이지 수는 2여야 합니다.");
 
-        // 2. [분할 테스트] 2페이지 문서를 낱장으로 분할
-        let split_ranges = vec![
-            split::SplitRange {
-                label: Some("split_page1".to_string()),
-                start: 1,
-                end: 1,
-            },
-            split::SplitRange {
-                label: Some("split_page2".to_string()),
-                start: 2,
-                end: 2,
-            },
-        ];
-
-        let split_res = split::split_pdf(
-            merged_pdf.to_str().unwrap(),
-            &split_ranges,
-            tmp_dir.to_str().unwrap(),
-            "prefix",
-        );
-        assert!(split_res.is_ok(), "PDF 분할 실패: {:?}", split_res.err());
-        let files = split_res.unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(Path::new(&files[0]).exists());
-        assert!(Path::new(&files[1]).exists());
-
-        // 3. [보안 가림 및 OCR/텍스트 삭제 테스트]
+        // 2. [보안 가림 및 OCR/텍스트 삭제 테스트]
         // 비밀번호 텍스트 위치(100, 700)에 블랙아웃 가림 적용
         let redacted_pdf = tmp_dir.join("redacted.pdf");
         let redactions = vec![redact::RedactionRegion {

@@ -1,19 +1,23 @@
+import { invoke } from '@tauri-apps/api/core';
 import * as pdfjsLib from 'pdfjs-dist';
-// 번들된 워커 파일 URL 참조
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import type { RedactionItem } from '../types/index';
+import { mediaBoxRectToViewportRect } from './coordMath';
 import { applyMosaicToCanvas } from './mosaicFilter';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export interface PageDimensions {
-  width: number;       // PDF 포인트 (72 DPI 기준 가로 크기)
-  height: number;      // PDF 포인트 (72 DPI 기준 세로 크기)
-  canvasWidth: number; // 실제 HTML Canvas 버퍼 픽셀 너비 (DPR 적용)
+  width: number;
+  height: number;
+  canvasWidth: number;
   canvasHeight: number;
-  viewportWidth: number; // CSS 레이아웃 픽셀 너비
+  viewportWidth: number;
   viewportHeight: number;
   scale: number;
   rotation: number;
+  mediaBox: [number, number, number, number];
+  viewport: pdfjsLib.PageViewport;
 }
 
 export class PdfDocManager {
@@ -21,41 +25,12 @@ export class PdfDocManager {
   private currentRenderTask: pdfjsLib.RenderTask | null = null;
   private renderSeq = 0;
 
-  // ponytail: chunked atob still copies once; direct binary read via plugin-fs if load stalls
-  private static base64ToBytes(b64: string): Uint8Array {
-    const comma = b64.indexOf(',');
-    const clean = comma >= 0 ? b64.slice(comma + 1) : b64;
-    const bin = atob(clean);
-    const len = bin.length;
-    const out = new Uint8Array(len);
-    const CHUNK = 0x8000;
-    for (let i = 0; i < len; i += CHUNK) {
-      const n = Math.min(CHUNK, len - i);
-      for (let j = 0; j < n; j++) out[i + j] = bin.charCodeAt(i + j);
-    }
-    return out;
-  }
-
-  async loadFromBase64(base64Data: string): Promise<number> {
-    const uint8Array = PdfDocManager.base64ToBytes(base64Data);
-
-    const loadingTask = pdfjsLib.getDocument({
-      data: uint8Array,
-      cMapUrl: 'cmaps/',
-      cMapPacked: true,
-    });
-
-    this.pdfDoc = await loadingTask.promise;
-    return this.pdfDoc.numPages;
-  }
-
   async loadFromUint8Array(data: Uint8Array): Promise<number> {
     const loadingTask = pdfjsLib.getDocument({
       data,
       cMapUrl: 'cmaps/',
       cMapPacked: true,
     });
-
     this.pdfDoc = await loadingTask.promise;
     return this.pdfDoc.numPages;
   }
@@ -64,12 +39,17 @@ export class PdfDocManager {
     return this.pdfDoc ? this.pdfDoc.numPages : 0;
   }
 
+  async getPage(pageNum: number): Promise<pdfjsLib.PDFPageProxy> {
+    if (!this.pdfDoc) throw new Error('PDF 문서가 로드되지 않았습니다.');
+    return await this.pdfDoc.getPage(pageNum);
+  }
+
   cancelCurrentRender() {
     if (this.currentRenderTask) {
       try {
         this.currentRenderTask.cancel();
-      } catch (_) {
-        // Ignore cancellation error
+      } catch {
+        // Ignore cancellation errors.
       }
       this.currentRenderTask = null;
     }
@@ -83,45 +63,39 @@ export class PdfDocManager {
   ): Promise<PageDimensions> {
     if (!this.pdfDoc) throw new Error('PDF 문서가 로드되지 않았습니다.');
 
-    // Cancel prior render without await; stale results are dropped via seq
     const seq = ++this.renderSeq;
-    if (this.currentRenderTask) {
-      try {
-        this.currentRenderTask.cancel();
-      } catch (_) {
-        // 취소 에러 무시
-      }
-      this.currentRenderTask = null;
-    }
+    this.cancelCurrentRender();
 
     const page = await this.pdfDoc.getPage(pageNum);
     const pageRotation = (page.rotate + (rotation || 0)) % 360;
     const viewport = page.getViewport({ scale, rotation: pageRotation });
     const unscaledViewport = page.getViewport({ scale: 1.0, rotation: pageRotation });
+    const mediaBox = (page.view as [number, number, number, number]) ?? [0, 0, unscaledViewport.width, unscaledViewport.height];
 
-    // macOS Retina 디스플레이 등 High-DPI 환경에 맞춘 devicePixelRatio 처리
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.floor(viewport.width * dpr);
-    canvas.height = Math.floor(viewport.height * dpr);
+    const rawW = viewport.width * dpr;
+    const rawH = viewport.height * dpr;
+    const maxDim = 4096;
+    const dimScale = Math.max(rawW, rawH) > maxDim ? maxDim / Math.max(rawW, rawH) : 1;
+    const effectiveDpr = dpr * dimScale;
+
+    canvas.width = Math.max(1, Math.floor(viewport.width * effectiveDpr));
+    canvas.height = Math.max(1, Math.floor(viewport.height * effectiveDpr));
     canvas.style.width = `${viewport.width}px`;
     canvas.style.height = `${viewport.height}px`;
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('2D 캔버스 컨텍스트를 가져올 수 없습니다.');
 
-    // Reset canvas transformation matrix completely before drawing to avoid inversion
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    const transform = dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined;
-
-    const renderContext = {
+    const transform = effectiveDpr !== 1 ? [effectiveDpr, 0, 0, effectiveDpr, 0, 0] : undefined;
+    const task = page.render({
       canvasContext: ctx,
-      viewport: viewport,
+      viewport,
       ...(transform ? { transform } : {}),
-    };
-
-    const task = page.render(renderContext);
+    });
     this.currentRenderTask = task;
     try {
       await task.promise;
@@ -129,6 +103,7 @@ export class PdfDocManager {
       if (this.currentRenderTask === task) {
         this.currentRenderTask = null;
       }
+      page.cleanup();
     }
     if (seq !== this.renderSeq) throw { name: 'RenderingCancelledException' };
 
@@ -141,22 +116,27 @@ export class PdfDocManager {
       viewportHeight: viewport.height,
       scale,
       rotation: viewport.rotation,
+      mediaBox,
+      viewport,
     };
   }
 
-
-  /// 페이지 썸네일을 Data URL로 빠르게 렌더링하고 리소스를 바로 해제
-  async renderThumbnail(pageNum: number, maxDim: number = 180, rotation: number = 0): Promise<string> {
+  async renderThumbnail(
+    pageNum: number,
+    maxDim: number = 200,
+    rotation: number = 0
+  ): Promise<string> {
     if (!this.pdfDoc) return '';
     try {
       const page = await this.pdfDoc.getPage(pageNum);
-      const unscaled = page.getViewport({ scale: 1.0, rotation });
+      const pageRotation = (page.rotate + (rotation || 0)) % 360;
+      const unscaled = page.getViewport({ scale: 1.0, rotation: pageRotation });
       const scale = Math.min(maxDim / unscaled.width, maxDim / unscaled.height);
-      const viewport = page.getViewport({ scale, rotation });
+      const viewport = page.getViewport({ scale, rotation: pageRotation });
 
       const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
       const ctx = canvas.getContext('2d');
       if (!ctx) return '';
 
@@ -166,67 +146,152 @@ export class PdfDocManager {
       canvas.width = 0;
       canvas.height = 0;
       return dataUrl;
-    } catch (_) {
+    } catch {
       return '';
     }
   }
 
   /**
-   * 가림 처리(모자이크, 블랙아웃, 화이트아웃)가 적용된 페이지를 고해상도 이미지로 변환(Flattening)하여
-   * 원본 텍스트/어노테이션이 완전히 픽셀로 바뀐 JPEG 데이터를 만듭니다.
+   * Render a redacted page at rotation = 0 in PDF.js native `page.view` space
+   * and return raw JPEG bytes for Stage 2 pipeline flattening.
    */
   async renderFlattenedRedactedPage(
     pageNum: number,
-    pageRedactions: any[],
+    pageRedactions: RedactionItem[],
     scale: number = 2.0
-  ): Promise<{ imageData: string; widthPts: number; heightPts: number }> {
+  ): Promise<Uint8Array> {
     if (!this.pdfDoc) throw new Error('PDF 문서가 로드되지 않았습니다.');
     const page = await this.pdfDoc.getPage(pageNum);
-    const viewport = page.getViewport({ scale });
-    const unscaledViewport = page.getViewport({ scale: 1.0 });
+    const viewport = page.getViewport({ scale, rotation: 0 });
+    const mediaBox = (page.view as [number, number, number, number]) ?? [0, 0, viewport.width / scale, viewport.height / scale];
 
     const canvas = document.createElement('canvas');
-    canvas.width = Math.floor(viewport.width);
-    canvas.height = Math.floor(viewport.height);
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('캔버스 2D 컨텍스트를 생성할 수 없습니다.');
 
-    // 1. PDF 원본 벡터 페이지를 고해상도로 렌더링
     await page.render({ canvasContext: ctx, viewport }).promise;
 
-    // 2. 가림 영역을 캔버스 픽셀에 직접 적용 (Bake / Flattening)
     for (const r of pageRedactions) {
-      const rx = r.normX * canvas.width;
-      const ry = r.normY * canvas.height;
-      const rw = r.normWidth * canvas.width;
-      const rh = r.normHeight * canvas.height;
+      const box = mediaBoxRectToViewportRect(
+        r.rect,
+        mediaBox,
+        (x, y) => viewport.convertToViewportPoint(x, y) as [number, number]
+      );
 
       if (r.style === 'blackout') {
         ctx.fillStyle = '#000000';
-        ctx.fillRect(rx, ry, rw, rh);
+        ctx.fillRect(box.left, box.top, box.width, box.height);
       } else if (r.style === 'whiteout') {
         ctx.fillStyle = '#ffffff';
-        ctx.fillRect(rx, ry, rw, rh);
+        ctx.fillRect(box.left, box.top, box.width, box.height);
       } else if (r.style === 'mosaic') {
-        applyMosaicToCanvas(ctx, rx, ry, rw, rh, (r.blockSize || 14) * scale);
+        applyMosaicToCanvas(
+          ctx,
+          box.left,
+          box.top,
+          box.width,
+          box.height,
+          (r.blockSize || 14) * scale
+        );
       }
     }
 
-    // 3. 고품질 JPEG Data URL 생성 (PDF Image XObject로 바로 삽입)
-    const imageData = canvas.toDataURL('image/jpeg', 0.9);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.9)
+    );
     page.cleanup();
     canvas.width = 0;
     canvas.height = 0;
 
-    return {
-      imageData,
-      widthPts: unscaledViewport.width,
-      heightPts: unscaledViewport.height,
-    };
+    if (!blob) {
+      throw new Error('플래트닝 JPEG 생성에 실패했습니다.');
+    }
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  /** Render a single page to JPEG or PNG bytes capped at 4096 px max side. */
+  async renderPageToImageBytes(
+    pageNum: number,
+    dpi: 72 | 150 | 300,
+    format: 'jpeg' | 'png',
+    quality: number,
+    rotation: number = 0
+  ): Promise<Uint8Array> {
+    if (!this.pdfDoc) throw new Error('PDF 문서가 로드되지 않았습니다.');
+    const page = await this.pdfDoc.getPage(pageNum);
+    const pageRotation = (page.rotate + (rotation || 0)) % 360;
+    const unscaled = page.getViewport({ scale: 1.0, rotation: pageRotation });
+    const rawScale = dpi / 72;
+    const maxScale = 4096 / Math.max(1, unscaled.width, unscaled.height);
+    const scale = Math.min(rawScale, maxScale);
+    const viewport = page.getViewport({ scale, rotation: pageRotation });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('캔버스 2D 컨텍스트를 생성할 수 없습니다.');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+
+    const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+    const blob = await new Promise<Blob | null>((resolve) =>
+      format === 'png'
+        ? canvas.toBlob(resolve, mime)
+        : canvas.toBlob(resolve, mime, Math.max(0.1, Math.min(1.0, quality)))
+    );
+    page.cleanup();
+    canvas.width = 0;
+    canvas.height = 0;
+    if (!blob) throw new Error(`${format.toUpperCase()} 인코딩에 실패했습니다.`);
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  /** Render a single page to JPEG bytes capped at 4096 px max side. */
+  async renderPageToJpegBytes(
+    pageNum: number,
+    dpi: 72 | 150 | 300,
+    quality: number,
+    rotation: number = 0
+  ): Promise<Uint8Array> {
+    return this.renderPageToImageBytes(pageNum, dpi, 'jpeg', quality, rotation);
+  }
+
+  /** Render a page to ImageData (1.5x scale, 4096 px max side) for visual pixel diff. */
+  async renderPageToImageData(
+    pageNum: number,
+    targetScale: number = 1.5
+  ): Promise<ImageData> {
+    if (!this.pdfDoc) throw new Error('PDF 문서가 로드되지 않았습니다.');
+    const page = await this.pdfDoc.getPage(pageNum);
+    const unscaled = page.getViewport({ scale: 1.0 });
+    const maxScale = 4096 / Math.max(1, unscaled.width, unscaled.height);
+    const scale = Math.min(targetScale, maxScale);
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('캔버스 2D 컨텍스트를 생성할 수 없습니다.');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    page.cleanup();
+    canvas.width = 0;
+    canvas.height = 0;
+    return data;
   }
 
   destroy() {
     this.renderSeq++;
+    this.cancelCurrentRender();
     if (this.pdfDoc) {
       this.pdfDoc.destroy();
       this.pdfDoc = null;
@@ -234,59 +299,49 @@ export class PdfDocManager {
   }
 }
 
-/// 단일 파일용 일회성 썸네일 생성 도우미 함수
-export async function generateThumbnailFromBase64(
-  base64Data: string,
-  pageNum: number = 1,
-  maxDim: number = 180,
-  rotation: number = 0
-): Promise<string> {
-  const manager = new PdfDocManager();
-  try {
-    await manager.loadFromBase64(base64Data);
-    const thumb = await manager.renderThumbnail(pageNum, maxDim, rotation);
-    manager.destroy();
-    return thumb;
-  } catch (e) {
-    manager.destroy();
-    return '';
+export class PdfDocManagerMap {
+  private managers = new Map<string, PdfDocManager>();
+  private pendingLoads = new Map<string, Promise<PdfDocManager>>();
+
+  get(sourceId: string): PdfDocManager | null {
+    return this.managers.get(sourceId) ?? null;
   }
-}
 
-/// 다중 페이지 배치 썸네일 생성 도우미 함수 (단일 Document 로드 + 점진적 청크 스트리밍)
-export async function generateThumbnailsBatch(
-  base64Data: string,
-  pageNumbers: number[],
-  maxDim: number = 180,
-  rotation: number = 0,
-  onChunkReady?: (chunk: Map<number, string>) => void,
-  isCancelled?: () => boolean
-): Promise<Map<number, string>> {
-  const manager = new PdfDocManager();
-  const results = new Map<number, string>();
-  try {
-    await manager.loadFromBase64(base64Data);
-    let currentChunk = new Map<number, string>();
+  async ensureLoaded(sourceId: string): Promise<PdfDocManager> {
+    const existingManager = this.managers.get(sourceId);
+    if (existingManager) return existingManager;
 
-    for (let i = 0; i < pageNumbers.length; i++) {
-      if (isCancelled?.()) break;
-      const pageNum = pageNumbers[i];
-      const thumb = await manager.renderThumbnail(pageNum, maxDim, rotation);
-      results.set(pageNum, thumb);
-      currentChunk.set(pageNum, thumb);
+    const pending = this.pendingLoads.get(sourceId);
+    if (pending) return pending;
 
-      if ((i + 1) % 10 === 0 || i === pageNumbers.length - 1) {
-        if (onChunkReady) {
-          onChunkReady(new Map(currentChunk));
-          currentChunk.clear();
-        }
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      }
+    const loadPromise = (async () => {
+      const buffer = await invoke<ArrayBuffer>('doc_get_bytes', { sourceId });
+      const manager = new PdfDocManager();
+      await manager.loadFromUint8Array(new Uint8Array(buffer));
+      this.managers.set(sourceId, manager);
+      return manager;
+    })();
+
+    this.pendingLoads.set(sourceId, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      this.pendingLoads.delete(sourceId);
     }
-  } catch (e) {
-    console.error('Batch thumbnail error:', e);
-  } finally {
-    manager.destroy();
   }
-  return results;
+
+  release(sourceId: string) {
+    const manager = this.managers.get(sourceId);
+    if (manager) {
+      manager.destroy();
+      this.managers.delete(sourceId);
+    }
+    void invoke('doc_close', { sourceId }).catch(() => {});
+  }
+
+  clear() {
+    for (const sourceId of Array.from(this.managers.keys())) {
+      this.release(sourceId);
+    }
+  }
 }

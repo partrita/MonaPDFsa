@@ -1,146 +1,373 @@
-use base64::prelude::*;
-use lopdf::Document;
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
-
-use monapdfsa_core::pdf::compress::{
-    compress_pdf_with_redactions, CompressionOptions, CompressionResult,
+use monapdfsa_core::pdf::crypto::{self, InspectOutcome, InspectedPdf};
+use monapdfsa_core::pdf::image_import::image_to_pdf_bytes;
+use monapdfsa_core::pdf::pipeline::{
+    execute_export_plan, parse_framed_payload, CoreError, ErrorCode, ExportPdfRequest,
+    ExportSplitRequest, OpenStatus, OperationReport, RepairOutcome, SourceMeta, SplitExportReport,
+    MAX_FRAMED_PAYLOAD_BYTES,
 };
+use monapdfsa_core::pdf::repair;
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::State;
 
-use monapdfsa_core::pdf::merge::{merge_pdfs, organize_and_export_pages, PageOrganizeSpec};
-use monapdfsa_core::pdf::redact::{apply_redactions_hybrid, FlattenedPageSpec, RedactionRegion};
-use monapdfsa_core::pdf::split::{split_pdf, SplitRange};
+use crate::session::{NewSourceMetadata, SessionStore, MAX_SESSION_BYTES};
 
-/// 프론트엔드로 반환되는 PDF 파일 메타데이터 및 Base64 바이너리 정보
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PdfFileInfo {
-    /// 원본 파일 전체 경로
-    pub file_path: String,
-    /// 파일 이름 (예: document.pdf)
-    pub file_name: String,
-    /// 파일 크기 (바이트)
-    pub file_size: u64,
-    /// 총 페이지 수
-    pub page_count: usize,
-    /// 뷰어 렌더링용 Base64 인코딩 데이터 문자열
-    pub base64_data: String,
-}
-
-/// 지정된 경로의 PDF 또는 이미지 파일을 읽어 메타데이터와 Base64 데이터를 반환하는 Tauri 커맨드
-#[tauri::command]
-pub fn read_pdf_file(path: String) -> Result<PdfFileInfo, String> {
-    let file_path = Path::new(&path);
-    if !file_path.exists() {
-        return Err(format!("파일이 존재하지 않습니다: {}", path));
-    }
-
-    let file_name = file_path
+fn display_name_of(path: &str) -> String {
+    Path::new(path)
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_else(|| "document.pdf".to_string());
+        .unwrap_or_else(|| "document.pdf".to_string())
+}
 
-    let ext = file_path
+fn lock_store<'a>(
+    state: &'a State<'_, Mutex<SessionStore>>,
+) -> Result<std::sync::MutexGuard<'a, SessionStore>, CoreError> {
+    state
+        .lock()
+        .map_err(|_| CoreError::io("SessionStore lock poisoned"))
+}
+
+/// Check the file size against the session cap before reading the file.
+fn read_pdf_file_checked(
+    state: &State<'_, Mutex<SessionStore>>,
+    path: &str,
+    replace_source_id: Option<&str>,
+) -> Result<Vec<u8>, CoreError> {
+    let meta = fs::metadata(path)
+        .map_err(|e| CoreError::io(format!("Failed to read file metadata: {}", e)))?;
+    let file_len = meta.len() as usize;
+    if file_len > MAX_SESSION_BYTES {
+        return Err(CoreError::new(
+            ErrorCode::MemoryLimitExceeded,
+            "File exceeds 256 MiB session limit",
+        ));
+    }
+    lock_store(state)?.check_quota_for(file_len, replace_source_id)?;
+    fs::read(path).map_err(|e| CoreError::io(format!("Failed to read '{}': {}", path, e)))
+}
+
+fn register_inspected(
+    state: &State<'_, Mutex<SessionStore>>,
+    original_bytes: Vec<u8>,
+    info: InspectedPdf,
+    path: &str,
+    replace_source_id: Option<&str>,
+) -> Result<SourceMeta, CoreError> {
+    let bytes = info.plain_bytes.unwrap_or(original_bytes);
+    lock_store(state)?.insert_replacing(
+        bytes,
+        NewSourceMetadata {
+            display_name: display_name_of(path),
+            page_count: info.page_count,
+            was_encrypted: info.was_encrypted,
+            owner_lock_removed: info.owner_lock_removed,
+            has_digital_signature: info.has_digital_signature,
+        },
+        path.to_string(),
+        replace_source_id,
+    )
+}
+
+#[tauri::command]
+pub async fn doc_open(
+    state: State<'_, Mutex<SessionStore>>,
+    path: String,
+    replace_source_id: Option<String>,
+) -> Result<OpenStatus, CoreError> {
+    if !Path::new(&path).exists() {
+        return Err(CoreError::io(format!("File does not exist: {}", path)));
+    }
+
+    let ext = Path::new(&path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let is_image = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp");
+    let is_image = matches!(ext.as_str(), "jpg" | "jpeg" | "png");
+    if !is_image && ext != "pdf" {
+        return Err(CoreError::new(
+            ErrorCode::UnsupportedFileType,
+            format!("Unsupported file extension: .{}", ext),
+        ));
+    }
 
-    let (bytes, page_count) = if is_image {
-        let pdf_bytes = monapdfsa_core::pdf::image_import::image_to_pdf_bytes(&path)?;
-        (pdf_bytes, 1)
-    } else {
-        let raw_bytes = fs::read(&path).map_err(|e| format!("파일 읽기 실패: {}", e))?;
-        let count = match Document::load_mem(&raw_bytes) {
-            Ok(doc) => doc.get_pages().len(),
-            Err(_) => 1,
-        };
-        (raw_bytes, count)
+    let display_name = display_name_of(&path);
+
+    if is_image {
+        let meta_len = fs::metadata(&path)
+            .map_err(|e| CoreError::io(format!("Failed to read file metadata: {}", e)))?
+            .len() as usize;
+        lock_store(&state)?.check_quota_for(meta_len, replace_source_id.as_deref())?;
+        let path_clone = path.clone();
+        let pdf_bytes = tauri::async_runtime::spawn_blocking(move || {
+            image_to_pdf_bytes(&path_clone).map_err(CoreError::io)
+        })
+        .await
+        .map_err(|e| CoreError::io(format!("Background task failed: {}", e)))??;
+        let source = lock_store(&state)?.insert_replacing(
+            pdf_bytes,
+            NewSourceMetadata {
+                display_name,
+                page_count: 1,
+                was_encrypted: false,
+                owner_lock_removed: false,
+                has_digital_signature: false,
+            },
+            path,
+            replace_source_id.as_deref(),
+        )?;
+        return Ok(OpenStatus::Ready { source });
+    }
+
+    let raw = read_pdf_file_checked(&state, &path, replace_source_id.as_deref())?;
+    let (raw, outcome) = tauri::async_runtime::spawn_blocking(move || {
+        let outcome = crypto::inspect_pdf_bytes(&raw);
+        (raw, outcome)
+    })
+    .await
+    .map_err(|e| CoreError::io(format!("Background task failed: {}", e)))?;
+
+    match outcome {
+        InspectOutcome::Ready(info) => {
+            let source =
+                register_inspected(&state, raw, info, &path, replace_source_id.as_deref())?;
+            Ok(OpenStatus::Ready { source })
+        }
+        InspectOutcome::PasswordRequired => Ok(OpenStatus::PasswordRequired {
+            file_path: path,
+            display_name,
+        }),
+        InspectOutcome::UnsupportedEncryption(message) => Ok(OpenStatus::UnsupportedEncryption {
+            file_path: path,
+            display_name,
+            message,
+        }),
+        InspectOutcome::Corrupted(error) => Ok(OpenStatus::Corrupted {
+            file_path: path,
+            display_name,
+            error,
+        }),
+    }
+}
+
+/// Open a password-protected PDF with a user password. Passwords are never stored.
+#[tauri::command]
+pub async fn doc_unlock(
+    state: State<'_, Mutex<SessionStore>>,
+    path: String,
+    password: String,
+    replace_source_id: Option<String>,
+) -> Result<SourceMeta, CoreError> {
+    let raw = read_pdf_file_checked(&state, &path, replace_source_id.as_deref())?;
+    let info = tauri::async_runtime::spawn_blocking(move || {
+        crypto::load_decrypted_bytes(&raw, &password)
+    })
+    .await
+    .map_err(|e| CoreError::io(format!("Background task failed: {}", e)))??;
+
+    register_inspected(&state, Vec::new(), info, &path, replace_source_id.as_deref())
+}
+
+/// Recover valid pages from a damaged PDF and load the result into the session.
+#[tauri::command]
+pub async fn doc_repair(
+    state: State<'_, Mutex<SessionStore>>,
+    path: String,
+    replace_source_id: Option<String>,
+) -> Result<RepairOutcome, CoreError> {
+    let raw = read_pdf_file_checked(&state, &path, replace_source_id.as_deref())?;
+    let (fixed, report) =
+        tauri::async_runtime::spawn_blocking(move || repair::repair_pdf_bytes(&raw))
+            .await
+            .map_err(|e| CoreError::io(format!("Background task failed: {}", e)))??;
+
+    let has_signature = crypto::bytes_have_signature(&fixed);
+    let source = lock_store(&state)?.insert_replacing(
+        fixed,
+        NewSourceMetadata {
+            display_name: display_name_of(&path),
+            page_count: report.recovered_pages,
+            was_encrypted: false,
+            owner_lock_removed: false,
+            has_digital_signature: has_signature,
+        },
+        path,
+        replace_source_id.as_deref(),
+    )?;
+
+    Ok(RepairOutcome { source, report })
+}
+
+#[tauri::command]
+pub fn doc_get_bytes(
+    state: State<'_, Mutex<SessionStore>>,
+    source_id: String,
+) -> Result<tauri::ipc::Response, CoreError> {
+    let bytes = {
+        let store = state
+            .lock()
+            .map_err(|_| CoreError::io("SessionStore lock poisoned"))?;
+        store.get_bytes(&source_id)?
+    };
+    Ok(tauri::ipc::Response::new((*bytes).clone()))
+}
+
+#[tauri::command]
+pub fn doc_close(
+    state: State<'_, Mutex<SessionStore>>,
+    source_id: String,
+) -> Result<(), CoreError> {
+    let mut store = state
+        .lock()
+        .map_err(|_| CoreError::io("SessionStore lock poisoned"))?;
+    store.remove(&source_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_pdf(
+    state: State<'_, Mutex<SessionStore>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<OperationReport, CoreError> {
+    let raw_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPageSpec,
+                "Expected raw binary IPC body",
+            ))
+        }
     };
 
-    let file_size = bytes.len() as u64;
-    let base64_data = BASE64_STANDARD.encode(&bytes);
+    let (req_header, asset_offset) = {
+        let (header, blob): (ExportPdfRequest, &[u8]) =
+            parse_framed_payload(&raw_bytes, MAX_FRAMED_PAYLOAD_BYTES)?;
+        let offset = raw_bytes.len() - blob.len();
+        (header, offset)
+    };
 
-    Ok(PdfFileInfo {
-        file_path: path,
-        file_name,
-        file_size,
-        page_count,
-        base64_data,
+    let source_ids: Vec<String> = req_header
+        .plan
+        .pages
+        .iter()
+        .map(|p| p.source_id.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let sources = {
+        let store = state
+            .lock()
+            .map_err(|_| CoreError::io("SessionStore lock poisoned"))?;
+        store.snapshot_sources(&source_ids)?
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let asset_blob = &raw_bytes[asset_offset..];
+        execute_export_plan(
+            &sources,
+            asset_blob,
+            &req_header.plan.assets,
+            &req_header.plan,
+            Path::new(&req_header.output_path),
+        )
     })
+    .await
+    .map_err(|e| CoreError::io(format!("Export background task failed: {}", e)))?
 }
 
-/// 여러 PDF 파일을 순서대로 병합하여 하나의 파일로 저장하는 Tauri 커맨드
 #[tauri::command]
-pub fn cmd_pdf_merge(input_paths: Vec<String>, output_path: String) -> Result<String, String> {
-    merge_pdfs(&input_paths, &output_path)
-}
-
-/// 원본 PDF를 지정된 구간별로 분할하여 개별 파일들로 저장하는 Tauri 커맨드
-#[tauri::command]
-pub fn cmd_pdf_split(
-    input_path: String,
-    ranges: Vec<SplitRange>,
-    output_dir: String,
-    output_prefix: String,
-) -> Result<Vec<String>, String> {
-    split_pdf(&input_path, &ranges, &output_dir, &output_prefix)
-}
-
-/// 통합 페이지 관리의 드래그 앤 드롭 재배치, 회전, 삭제 결과에 따라
-/// 다중 문서의 임의 페이지들을 새로운 PDF로 조립하여 내보내는 Tauri 커맨드
-#[tauri::command]
-pub fn cmd_pdf_organize_and_export(
-    pages: Vec<PageOrganizeSpec>,
-    output_path: String,
-) -> Result<String, String> {
-    organize_and_export_pages(&pages, &output_path)
-}
-
-/// 분할 지점으로 나눈 페이지 그룹들을 선택한 폴더에 번호가 붙은 PDF 파일로 저장하는 Tauri 커맨드
-#[tauri::command]
-pub fn cmd_pdf_split_all(
-    groups: Vec<Vec<PageOrganizeSpec>>,
-    output_dir: String,
-    base_name: String,
-) -> Result<Vec<String>, String> {
-    if groups.len() < 2 {
-        return Err("분할할 페이지 그룹이 2개 이상이어야 합니다.".to_string());
-    }
-    for (idx, group) in groups.iter().enumerate() {
-        if group.is_empty() {
-            return Err(format!("{}번째 분할 그룹이 비어 있습니다.", idx + 1));
+pub async fn export_split_pdfs(
+    state: State<'_, Mutex<SessionStore>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<SplitExportReport, CoreError> {
+    let raw_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPageSpec,
+                "Expected raw binary IPC body",
+            ))
         }
+    };
+
+    let (req_header, asset_offset) = {
+        let (header, blob): (ExportSplitRequest, &[u8]) =
+            parse_framed_payload(&raw_bytes, MAX_FRAMED_PAYLOAD_BYTES)?;
+        let offset = raw_bytes.len() - blob.len();
+        (header, offset)
+    };
+
+    if req_header.plans.len() < 2 {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPageSpec,
+            "At least two split groups are required",
+        ));
     }
 
-    let dir = Path::new(&output_dir);
+    let dir = PathBuf::from(&req_header.output_dir);
     if !dir.is_dir() {
-        return Err(format!("저장 폴더가 존재하지 않습니다: {}", output_dir));
+        return Err(CoreError::io(format!(
+            "Output directory does not exist: {}",
+            req_header.output_dir
+        )));
     }
 
-    if base_name.trim().is_empty() {
-        return Err("분할 파일 이름이 비어 있습니다.".to_string());
+    if req_header.base_name.trim().is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::InvalidPageSpec,
+            "Base file name cannot be empty",
+        ));
     }
-    let stem = Path::new(&base_name)
+    let stem = Path::new(&req_header.base_name)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "document".to_string());
 
-    let mut saved = Vec::with_capacity(groups.len());
-    let mut number = 1u32;
-    for group in &groups {
-        let (path, next_number) = next_split_output_path(dir, &stem, number);
-        let output_path = path.to_string_lossy().to_string();
-        organize_and_export_pages(group, &output_path)?;
-        saved.push(output_path);
-        number = next_number;
-    }
+    let source_ids: Vec<String> = req_header
+        .plans
+        .iter()
+        .flat_map(|pl| pl.pages.iter().map(|p| p.source_id.clone()))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
 
-    Ok(saved)
+    let sources = {
+        let store = state
+            .lock()
+            .map_err(|_| CoreError::io("SessionStore lock poisoned"))?;
+        store.snapshot_sources(&source_ids)?
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let asset_blob = &raw_bytes[asset_offset..];
+        let mut files = Vec::with_capacity(req_header.plans.len());
+        let mut number = 1u32;
+
+        for plan in &req_header.plans {
+            let (out_path, next_num) = next_split_output_path(&dir, &stem, number);
+            let report = execute_export_plan(
+                &sources,
+                asset_blob,
+                &req_header.assets,
+                plan,
+                &out_path,
+            )?;
+            files.push(report);
+            number = next_num;
+        }
+
+        Ok(SplitExportReport { files })
+    })
+    .await
+    .map_err(|e| CoreError::io(format!("Split export background task failed: {}", e)))?
 }
 
-/// 분할 파일 경로를 만든다. 같은 이름의 파일이 있으면 다음 번호로 건너뛴다.
+/// Build the next non-colliding `{stem}_{n}.pdf` output path.
 fn next_split_output_path(dir: &Path, stem: &str, start: u32) -> (PathBuf, u32) {
     let mut number = start;
     loop {
@@ -152,60 +379,112 @@ fn next_split_output_path(dir: &Path, stem: &str, start: u32) -> (PathBuf, u32) 
     }
 }
 
-
-/// 모자이크, 블랙아웃, 화이트아웃 가림 영역을 적용하고 원본 텍스트를 삭제한 영구 가림 PDF를 저장하는 Tauri 커맨드
-#[tauri::command]
-pub fn cmd_pdf_apply_redactions(
-    input_path: String,
-    output_path: String,
-    redactions: Vec<RedactionRegion>,
-    flattened_pages: Option<Vec<FlattenedPageSpec>>,
-) -> Result<String, String> {
-    let fl_pages = flattened_pages.unwrap_or_default();
-    apply_redactions_hybrid(&input_path, &output_path, &fl_pages, &redactions)
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteJpgPageRequest {
+    pub output_dir: String,
+    pub file_stem: String,
+    pub page_number: u32,
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
-/// 원본 PDF를 0-100 압축 레벨로 처리하여 이미지 재인코딩 + 스트림 압축 결과를 저장하는 Tauri 커맨드
-/// 작업 중인 가림 처리(플래트닝 및 벡터 가림)가 전달되면 먼저 적용한 뒤 최적화합니다.
-#[tauri::command]
-pub fn cmd_compress_pdf(
-    input_path: String,
-    level: u8,
-    output_path: String,
-    redactions: Option<Vec<RedactionRegion>>,
-    flattened_pages: Option<Vec<FlattenedPageSpec>>,
-) -> Result<CompressionResult, String> {
-    if level > 100 {
-        return Err("압축 레벨은 0-100 이어야 합니다.".to_string());
+/// Atomically create a numbered image file (`<stem>_page_001.<ext>`, `_1.<ext>` on collision).
+pub fn write_image_page_to_dir(
+    dir: &Path,
+    file_stem: &str,
+    page_number: u32,
+    image_bytes: &[u8],
+    ext: &str,
+) -> Result<String, CoreError> {
+    if !dir.is_dir() {
+        return Err(CoreError::io(format!(
+            "Output directory does not exist: {}",
+            dir.display()
+        )));
     }
-    let fl_pages = flattened_pages.unwrap_or_default();
-    let reds = redactions.unwrap_or_default();
-    compress_pdf_with_redactions(
-        &input_path,
-        &CompressionOptions { level, output_path },
-        &fl_pages,
-        &reds,
-    )
-}
-
-
-/// Base64 데이터를 디코딩하여 지정된 파일 경로에 바로 저장하는 보조 커맨드
-#[tauri::command]
-pub fn save_file_bytes(output_path: String, base64_data: String) -> Result<String, String> {
-    let b64_str = if let Some(pos) = base64_data.find(',') {
-        &base64_data[pos + 1..]
+    let clean_stem = Path::new(file_stem)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "page".to_string());
+    let safe_ext = if ext.eq_ignore_ascii_case("png") {
+        "png"
     } else {
-        base64_data.as_str()
+        "jpg"
     };
 
-    let bytes = BASE64_STANDARD
-        .decode(b64_str)
-        .map_err(|e| format!("Base64 디코딩 실패: {}", e))?;
+    let mut suffix = 0u32;
+    loop {
+        let name = if suffix == 0 {
+            format!("{}_page_{:03}.{}", clean_stem, page_number, safe_ext)
+        } else {
+            format!("{}_page_{:03}_{}.{}", clean_stem, page_number, suffix, safe_ext)
+        };
+        let candidate = dir.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(image_bytes)
+                    .map_err(|e| CoreError::io(format!("Failed to write {}: {}", safe_ext.to_uppercase(), e)))?;
+                file.sync_all()
+                    .map_err(|e| CoreError::io(format!("Failed to sync {}: {}", safe_ext.to_uppercase(), e)))?;
+                return Ok(candidate.to_string_lossy().to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+            }
+            Err(e) => {
+                return Err(CoreError::io(format!(
+                    "Failed to create '{}': {}",
+                    candidate.display(),
+                    e
+                )));
+            }
+        }
+    }
+}
 
-    fs::write(&output_path, bytes)
-        .map_err(|e| format!("파일 쓰기 실패 '{}': {}", output_path, e))?;
+/// Atomically create a numbered `.jpg` file (`<stem>_page_001.jpg`, `_1.jpg` on collision).
+pub fn write_jpg_page_to_dir(
+    dir: &Path,
+    file_stem: &str,
+    page_number: u32,
+    jpeg_bytes: &[u8],
+) -> Result<String, CoreError> {
+    write_image_page_to_dir(dir, file_stem, page_number, jpeg_bytes, "jpg")
+}
 
-    Ok(output_path)
+#[tauri::command]
+pub async fn write_jpg_page(request: tauri::ipc::Request<'_>) -> Result<String, CoreError> {
+    let raw_bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => {
+            return Err(CoreError::new(
+                ErrorCode::InvalidPageSpec,
+                "Expected raw binary IPC body",
+            ))
+        }
+    };
+
+    let (req, offset) = {
+        let (header, blob): (WriteJpgPageRequest, &[u8]) =
+            parse_framed_payload(&raw_bytes, MAX_FRAMED_PAYLOAD_BYTES)?;
+        let offset = raw_bytes.len() - blob.len();
+        (header, offset)
+    };
+
+    let ext = req.format.unwrap_or_else(|| "jpg".to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        write_image_page_to_dir(
+            Path::new(&req.output_dir),
+            &req.file_stem,
+            req.page_number,
+            &raw_bytes[offset..],
+            &ext,
+        )
+    })
+    .await
+    .map_err(|e| CoreError::io(format!("JPG write task failed: {}", e)))?
 }
 
 #[cfg(test)]
@@ -216,8 +495,15 @@ mod tests {
 
     #[test]
     fn split_output_names_use_numbers_and_skip_existing_files() {
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("monapdfsa_split_{}_{}", std::process::id(), unique));
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "monapdfsa_split_{}_{}",
+            std::process::id(),
+            unique
+        ));
         fs::create_dir_all(&dir).unwrap();
 
         let (first, next) = next_split_output_path(&dir, "document", 1);
@@ -226,7 +512,10 @@ mod tests {
 
         fs::write(&first, b"existing").unwrap();
         let (second, next) = next_split_output_path(&dir, "document", next);
-        assert_eq!(second.file_name().unwrap().to_string_lossy(), "document_2.pdf");
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "document_2.pdf"
+        );
         assert_eq!(next, 3);
 
         fs::remove_dir_all(&dir).unwrap();

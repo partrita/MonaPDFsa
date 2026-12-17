@@ -6,7 +6,7 @@ authors = ["Taeyoon Kim <deepthough@postech.ac.kr>"]
 license = "MIT"
 repository = ""
 edition = "2021"
-rust-version = "1.77.2"
+rust-version = "1.88"
 default-run = "app"
 
 [[bin]]
@@ -31,5 +31,3 @@ tauri = { version = "2.11.3", features = [] }
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
-lopdf = "0.45"
-base64 = "0.22"

@@ -6,10 +6,20 @@ function clampRect(
   w: number,
   h: number
 ): { x: number; y: number; w: number; h: number } | null {
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(w) ||
+    !Number.isFinite(h) ||
+    w <= 0 ||
+    h <= 0
+  ) {
+    return null;
+  }
   const cx = Math.max(0, Math.floor(x));
   const cy = Math.max(0, Math.floor(y));
-  const cw = Math.min(canvasW - cx, Math.ceil(w));
-  const ch = Math.min(canvasH - cy, Math.ceil(h));
+  const cw = Math.min(canvasW - cx, Math.ceil(x + w) - cx);
+  const ch = Math.min(canvasH - cy, Math.ceil(y + h) - cy);
   if (cw <= 0 || ch <= 0) return null;
   return { x: cx, y: cy, w: cw, h: ch };
 }

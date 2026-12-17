@@ -1,6 +1,6 @@
-import React from 'react';
-import { User, Cpu, Layout, Package, ShieldCheck, ExternalLink } from 'lucide-react';
-import { APP_INFO, ARCHITECTURE, TechEntry } from '../utils/techStack';
+import React, { useEffect, useState } from 'react';
+import { User, Layout, ShieldCheck, ExternalLink } from 'lucide-react';
+import { APP_INFO, ARCHITECTURE, getAppVersion, TechEntry } from '../utils/techStack';
 
 function Section({ title, icon: Icon, children }: { title: string; icon: React.ElementType; children: React.ReactNode }) {
   return (
@@ -24,6 +24,12 @@ function Row({ entry }: { entry: TechEntry }) {
 }
 
 export const AboutTab: React.FC = () => {
+  const [version, setVersion] = useState<string>(APP_INFO.version);
+
+  useEffect(() => {
+    void getAppVersion().then(setVersion);
+  }, []);
+
   return (
     <div className="flex-1 overflow-y-auto p-6">
       <div className="max-w-3xl mx-auto space-y-5">
@@ -37,7 +43,7 @@ export const AboutTab: React.FC = () => {
           <div>
             <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100">{APP_INFO.name}</h1>
             <p className="text-sm text-gray-500 dark:text-gray-400">
-              v{APP_INFO.version} · {APP_INFO.license}
+              v{version} · {APP_INFO.license}
             </p>
 
           </div>

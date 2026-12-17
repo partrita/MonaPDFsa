@@ -1,9 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
+import type { OperationReport } from '../types';
+import { Modal } from './Modal';
 import {
-  Gauge,
-  X,
   FileDown,
   AlertCircle,
   CheckCircle2,
@@ -14,25 +13,14 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 
-export interface CompressionResult {
-  output_path: string;
-  original_size: number;
-  compressed_size: number;
-  reduction_percent: number;
-  pages: number;
-  image_count: number;
-  structure_stripped: boolean;
-}
-
 interface CompressModalProps {
   open: boolean;
-  inputPath: string;
   inputName: string;
   inputSize: number;
   redactionsCount?: number;
-  onCompress?: (outputPath: string, level: number) => Promise<CompressionResult>;
+  onCompress: (outputPath: string, level: number) => Promise<OperationReport>;
   onClose: () => void;
-  onDone: (result: CompressionResult) => void;
+  onDone: (result: OperationReport) => void;
 }
 
 function fmt(bytes: number): string {
@@ -43,7 +31,6 @@ function fmt(bytes: number): string {
 
 export const CompressModal: React.FC<CompressModalProps> = ({
   open,
-  inputPath,
   inputName,
   inputSize,
   redactionsCount = 0,
@@ -171,13 +158,7 @@ export const CompressModal: React.FC<CompressModalProps> = ({
       setLoading(true);
       setError(null);
 
-      const r = onCompress
-        ? await onCompress(out, assessment.level)
-        : await invoke<CompressionResult>('cmd_compress_pdf', {
-            inputPath,
-            level: assessment.level,
-            outputPath: out,
-          });
+      const r = await onCompress(out, assessment.level);
 
       setLoading(false);
       onDone(r);
@@ -194,34 +175,13 @@ export const CompressModal: React.FC<CompressModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      {/* Backdrop */}
-      <div
-        className="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"
-        onClick={!loading ? onClose : undefined}
-      />
-
-      {/* Modal Dialog Card */}
-      <div className="relative w-full max-w-lg bg-white dark:bg-gray-900 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-800 overflow-hidden select-none animate-in fade-in zoom-in-95 duration-150">
-        {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-800/40">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 flex items-center justify-center shadow-inner">
-              <Gauge className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-bold text-gray-900 dark:text-gray-100">PDF 용량 최적화</h2>
-              <p className="text-[11px] text-gray-500 dark:text-gray-400">목표 용량을 설정하여 압축을 수행합니다</p>
-            </div>
-          </div>
-          {/*<button
-            onClick={onClose}
-            disabled={loading}
-            className="p-1.5 rounded-lg hover:bg-gray-200 dark:hover:bg-gray-800 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition disabled:opacity-40"
-          >
-            <X className="w-4 h-4" />
-          </button>*/}
-        </div>
+    <Modal
+      open={open}
+      title="PDF 용량 최적화"
+      subtitle="목표 용량을 설정하여 압축을 수행합니다"
+      busy={loading}
+      onClose={onClose}
+    >
 
         {/* Content Body */}
         <div className="p-5 space-y-4">
@@ -391,7 +351,6 @@ export const CompressModal: React.FC<CompressModalProps> = ({
             </button>
           )}
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 };

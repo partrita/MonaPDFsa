@@ -9,7 +9,6 @@ target/
 src-tauri/target/
 src-tauri/gen/
 **/*.rs.bk
-Cargo.lock
 
 # Local Cargo configs (machine-specific paths)
 .cargo/
@@ -43,3 +42,4 @@ pnpm-debug.log*
 .agents/
 skills-lock.json
 examples/*_redacted.pdf
+egm_lite_*.md

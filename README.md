@@ -11,59 +11,22 @@ The app uses Rust, Tauri v2, React, TypeScript, and Tailwind CSS. It runs on Win
 
 ### PDF Redaction
 
-- **Mosaic, Blackout, and Whiteout**: Draw mask boxes on any page to hide sensitive content.
-- **Permanent Text Removal**: Remove PDF text operators and annotations inside each masked area to block copy, search, and OCR.
-- **High-DPI Coordinate Support**: Keep mask positions and sizes accurate on Retina and High-DPI displays.
-- **Unsaved Edit Preservation**: Keep pending redactions when you run the size optimizer.
+- Mosaic, Blackout, and Whiteout: Draw mask boxes on any page to hide sensitive content.
+- Permanent Text Removal: Remove PDF text operators and annotations inside each masked area to block copy, search, and OCR.
+- High-DPI Coordinate Support: Keep mask positions and sizes accurate on Retina and High-DPI displays.
+- Unsaved Edit Preservation: Keep pending redactions when you run the size optimizer.
 
 ### Page Organizer
 
-- **Reorder Pages**: Drag page cards to change the page order.
-- **Merge PDFs and Images**: Add multiple PDF, JPG, and PNG files into one document.
-- **Rotate and Delete**: Rotate pages by 90° or remove unwanted pages.
-- **Split and Save**: Mark split points with the scissors icon, then save numbered PDF files to a chosen folder.
+- Reorder Pages: Drag page cards to change the page order.
+- Merge PDFs and Images: Add multiple PDF, JPG, and PNG files into one document.
+- Rotate and Delete: Rotate pages by 90° or remove unwanted pages.
+- Split and Save: Mark split points with the scissors icon, then save numbered PDF files to a chosen folder.
 
 ### Size Optimizer and Performance
 
-- **Target Size Compression**: Enter a target size in MB or select a preset (`75%`, `50%`, or `25%`).
-- **Fast Thumbnail Loading**: `generateThumbnailsBatch` reuses one document instance to render 100+ page documents without repeated decoding (`~0.69 ms` vs `~1.86 ms` per decode loop).
-
-## Roadmap (iLovePDF Feature Checklist)
-
-This list tracks lightweight iLovePDF features for MonaPDFsa. Heavy conversions (Office, HTML, OCR) are excluded to keep the app small.
-
-### Organize PDF
-
-- [x] **Merge PDF**: Combine multiple PDF files into one document.
-- [x] **Split PDF**: Split one PDF into multiple files.
-- [x] **Remove Pages**: Delete selected pages from a PDF.
-- [x] **Organize Pages**: Reorder pages with drag and drop.
-- [ ] **Extract Pages**: Save selected pages as a new PDF.
-
-### Optimize PDF
-
-- [x] **Compress PDF**: Reduce PDF file size by target MB or percentage.
-- [ ] **Repair PDF**: Fix damaged PDF files and recover data.
-
-### Convert
-
-- [x] **JPG/PNG to PDF**: Add JPG and PNG images into a PDF document.
-- [ ] **PDF to JPG**: Export PDF pages as JPG images.
-
-### Edit PDF
-
-- [x] **Rotate PDF**: Rotate pages by 90°.
-- [ ] **Add Page Numbers**: Insert page numbers into a PDF.
-- [ ] **Add Watermark**: Place text or image watermarks on pages.
-- [ ] **Crop PDF**: Trim page margins or selected areas.
-
-### PDF Security
-
-- [x] **Redact PDF**: Remove sensitive text and apply mosaic, blackout, or whiteout masks.
-- [ ] **Unlock PDF**: Remove password protection from a PDF.
-- [ ] **Protect PDF**: Add a password and encrypt a PDF.
-- [ ] **Sign PDF**: Add electronic signatures to a PDF.
-- [ ] **Compare PDF**: Show differences between two PDF files.
+- Target Size Compression: Enter a target size in MB or select a preset (`75%`, `50%`, or `25%`).
+- Shared In-Memory Session: Keep source PDFs in `SessionStore` (256 MiB limit) and render thumbnails directly from open PDF.js document managers.
 
 ## Screenshots
 
@@ -166,8 +129,8 @@ cargo tauri build
 
 ## CI and Release Workflows
 
-- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: Runs on `push` and `pull_request` to `main`. Executes Node.js and Rust tests, then builds Windows, macOS, and Linux artifacts without publishing a release.
-- **Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: Runs when you push a `v*` tag. Executes tests and publishes Windows (`.exe`/`.msi`), macOS (`.dmg`), and Linux (`.deb`/`.AppImage`) installers to GitHub Releases.
+- CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs on `push` and `pull_request` to `main`. Executes Node.js and Rust tests, then builds Windows, macOS, and Linux artifacts without publishing a release.
+- Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Runs when you push a `v*` tag. Executes tests and publishes Windows (`.exe`/`.msi`), macOS (`.dmg`), and Linux (`.deb`/`.AppImage`) installers to GitHub Releases.
 
 ```bash
 git tag v0.1.0

@@ -1,15 +1,23 @@
-import React, { lazy, Suspense, useState, useEffect, useRef, useCallback } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback, useMemo } from 'react';
 import { open, save } from '@tauri-apps/plugin-dialog';
-import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Navbar, ActiveTab } from './components/Navbar';
 import { Toolbar } from './components/Toolbar';
 import { PdfViewer } from './components/PdfViewer';
-import { RedactionSidebar } from './components/RedactionSidebar';
-import type { PdfDocManager } from './utils/pdfRenderer';
-import { RedactionItem, RedactionMode, LoadedPdf } from './types';
+import { EditInspectorSidebar } from './components/EditInspectorSidebar';
 import { Toast } from './components/Toast';
+import { UnlockModal } from './components/UnlockModal';
+import { RepairReportModal } from './components/RepairReportModal';
+import { ProtectModal } from './components/ProtectModal';
+import { WatermarkModal } from './components/WatermarkModal';
+import { PageNumbersModal } from './components/PageNumbersModal';
+import { SignatureModal } from './components/SignatureModal';
+import { ExportJpgModal } from './components/ExportJpgModal';
+import { CompareModal } from './components/CompareModal';
+import { RedactionMode, SessionPage, RepairReport } from './types';
+import { useDocumentSession } from './hooks/useDocumentSession';
+import { buildAndExportPdf, buildAndExportSplitPdfs } from './utils/exportPlanBuilder';
 
-// Load the heavy PDF engine and secondary tabs only when the user needs them.
 const PageManagerTab = lazy(() =>
   import('./components/PageManagerTab').then((m) => ({ default: m.PageManagerTab }))
 );
@@ -20,316 +28,517 @@ const CompressModal = lazy(() =>
   import('./components/CompressModal').then((m) => ({ default: m.CompressModal }))
 );
 
+const SUPPORTED_DROP_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg']);
+
+function isSupportedDropPath(path: string): boolean {
+  const dot = path.lastIndexOf('.');
+  if (dot < 0) return false;
+  return SUPPORTED_DROP_EXTS.has(path.slice(dot + 1).toLowerCase());
+}
+
 export default function App() {
   const [isDark, setIsDark] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>('viewer');
   const [organizerMounted, setOrganizerMounted] = useState(false);
 
-  // PDF Viewer State
-  const [loadedPdf, setLoadedPdf] = useState<LoadedPdf | null>(null);
-  const docManagerRef = useRef<PdfDocManager | null>(null);
+  const {
+    session,
+    activePage,
+    activePageNumber,
+    docManagersRef,
+    canUndo,
+    canRedo,
+    openFiles,
+    unlockFile,
+    repairFile,
+    setProtectRule,
+    setWatermark,
+    setPageNumbers,
+    closeSession,
+    setActivePageId,
+    navigateByIndex,
+    addRedaction,
+    updateRedaction,
+    removeRedaction,
+    clearPageRedactions,
+    clearAllRedactions,
+    setPageCropBox,
+    addSignature,
+    updateSignature,
+    removeSignature,
+    undo,
+    redo,
+    reorderPages,
+    movePage,
+    rotatePage,
+    rotateAllPages,
+    reversePages,
+    toggleSplitBreak,
+    toggleSelectPage,
+    selectAllPages,
+    removePage,
+    clearAllPages,
+    markSaved,
+  } = useDocumentSession();
 
-  const getDocManager = useCallback(async () => {
-    if (!docManagerRef.current) {
-      const { PdfDocManager } = await import('./utils/pdfRenderer');
-      docManagerRef.current = new PdfDocManager();
-    }
-    return docManagerRef.current;
-  }, []);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(0);
   const [scale, setScale] = useState(1.0);
   const [mode, setMode] = useState<RedactionMode>('hand');
   const [blockSize, setBlockSize] = useState(10);
-  const [redactions, setRedactions] = useState<RedactionItem[]>([]);
   const [selectedRedactionId, setSelectedRedactionId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [compressOpen, setCompressOpen] = useState(false);
-  const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [protectOpen, setProtectOpen] = useState(false);
+  const [watermarkOpen, setWatermarkOpen] = useState(false);
+  const [pageNumbersOpen, setPageNumbersOpen] = useState(false);
+  const [signatureOpen, setSignatureOpen] = useState(false);
+  const [exportJpgOpen, setExportJpgOpen] = useState(false);
+  const [compareState, setCompareState] = useState<{ open: boolean; initialFileB?: string }>({ open: false });
+  const [unlockTarget, setUnlockTarget] = useState<{
+    filePath: string;
+    displayName: string;
+    mode: 'replace' | 'append';
+  } | null>(null);
+  const [repairTarget, setRepairTarget] = useState<{
+    filePath: string;
+    displayName: string;
+    message?: string;
+    mode: 'replace' | 'append';
+    stage: 'offer' | 'report';
+    report?: RepairReport;
+    busy: boolean;
+    error: string | null;
+  } | null>(null);
+  const anyModalOpen =
+    compressOpen ||
+    protectOpen ||
+    watermarkOpen ||
+    pageNumbersOpen ||
+    signatureOpen ||
+    exportJpgOpen ||
+    compareState.open ||
+    !!unlockTarget ||
+    !!repairTarget;
+  const [notification, setNotification] = useState<{
+    type: 'success' | 'error';
+    message: string;
+    detail?: string;
+  } | null>(null);
 
-  // Sync theme with html class
   useEffect(() => {
-    if (isDark) {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-    }
+    document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
 
-  // Mount the organizer tab on first use, then keep its state.
   useEffect(() => {
     if (activeTab === 'organizer') setOrganizerMounted(true);
   }, [activeTab]);
 
-  // Open PDF file handler
-  const handleOpenFile = useCallback(async () => {
+  const totalRedactionsCount = useMemo(
+    () => session.pages.reduce((sum, p) => sum + p.redactions.length, 0),
+    [session.pages]
+  );
+
+  const primarySource = useMemo(() => {
+    const firstPage = session.pages[0];
+    if (!firstPage) return null;
+    return session.sources[firstPage.sourceId] ?? null;
+  }, [session.pages, session.sources]);
+
+  const totalInputBytes = useMemo(
+    () => Object.values(session.sources).reduce((sum, s) => sum + s.fileSize, 0),
+    [session.sources]
+  );
+
+  const anySourceHasSignature = useMemo(
+    () => Object.values(session.sources).some((s) => s.hasDigitalSignature),
+    [session.sources]
+  );
+
+  const handleOpenPaths = useCallback(
+    async (paths: string[], modeChoice: 'replace' | 'append') => {
+      if (modeChoice === 'replace' && session.dirty) {
+        const ok = window.confirm('저장하지 않은 편집 내용이 있습니다. 새 문서로 교체하시겠습니까?');
+        if (!ok) return;
+      }
+
+      const res = await openFiles(paths, modeChoice);
+      const firstBlocked = res.blocked[0];
+      if (firstBlocked) {
+        if (firstBlocked.kind === 'password') {
+          setUnlockTarget({ ...firstBlocked, mode: modeChoice });
+        } else {
+          setRepairTarget({
+            ...firstBlocked,
+            mode: modeChoice,
+            stage: 'offer',
+            busy: false,
+            error: null,
+          });
+        }
+      }
+      if (res.addedPages > 0) {
+        if (modeChoice === 'replace') {
+          setScale(1.0);
+          setSelectedRedactionId(null);
+          setActiveTab('viewer');
+        }
+        const warnText = res.warnings.length > 0 ? `\n${res.warnings.join('\n')}` : '';
+        setNotification({
+          type: 'success',
+          message: `${res.addedPages}페이지를 불러왔습니다.${warnText}`,
+        });
+      } else if (res.errors.length > 0) {
+        setNotification({
+          type: 'error',
+          message: res.errors.join('\n'),
+        });
+      }
+    },
+    [openFiles, session.dirty]
+  );
+
+  // Root Tauri v2 drag-and-drop listener.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (disposed || event.payload.type !== 'drop') return;
+        if (anyModalOpen || isSaving) return;
+
+        const paths = event.payload.paths;
+        if (!paths || paths.length === 0) return;
+
+        const valid = paths.filter(isSupportedDropPath);
+        if (valid.length === 0) {
+          setNotification({
+            type: 'error',
+            message: '지원하지 않는 파일 형식입니다. (.pdf, .png, .jpg, .jpeg만 지원)',
+          });
+          return;
+        }
+
+        const dropMode = activeTab === 'organizer' ? 'append' : 'replace';
+        if (
+          dropMode === 'replace' &&
+          session.pages.length > 0 &&
+          valid.length === 1 &&
+          valid[0].toLowerCase().endsWith('.pdf')
+        ) {
+          const openForCompare = window.confirm(
+            '확인: 새 문서로 교체\n취소: 현재 문서와 시각 비교 (Compare PDF)'
+          );
+          if (!openForCompare) {
+            setCompareState({ open: true, initialFileB: valid[0] });
+            return;
+          }
+        }
+        void handleOpenPaths(valid, dropMode);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [activeTab, anyModalOpen, isSaving, handleOpenPaths]);
+
+  const handleOpenFileDialog = useCallback(async () => {
     try {
       const selected = await open({
         multiple: false,
-        filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
+        filters: [
+          { name: 'All Supported Files', extensions: ['pdf', 'png', 'jpg', 'jpeg'] },
+          { name: 'PDF Documents', extensions: ['pdf'] },
+          { name: 'Images', extensions: ['png', 'jpg', 'jpeg'] },
+        ],
       });
       if (!selected || Array.isArray(selected)) return;
-      const targetPath = selected;
-
-      const info: any = await invoke('read_pdf_file', { path: targetPath });
-      const manager = await getDocManager();
-      const pages = await manager.loadFromBase64(info.base64_data);
-
-      setLoadedPdf({
-        filePath: info.file_path,
-        fileName: info.file_name,
-        fileSize: info.file_size,
-        pageCount: pages,
-        base64Data: info.base64_data,
-      });
-
-      setTotalPages(pages);
-      setCurrentPage(1);
-      setScale(1.0);
-      setRedactions([]);
-      setActiveTab('viewer');
-      setNotification({
-        type: 'success',
-        message: `'${info.file_name}' (${pages}페이지) 문서를 불러왔습니다.`,
-      });
+      await handleOpenPaths([selected], 'replace');
     } catch (err: any) {
-      console.error('Failed to open PDF:', err);
       setNotification({
         type: 'error',
-        message: `PDF 열기 실패: ${err?.toString() || '알 수 없는 오류'}`,
+        message: `파일 열기 실패: ${err?.message || String(err)}`,
       });
     }
-  }, [getDocManager]);
+  }, [handleOpenPaths]);
 
-  // Save redacted PDF with True High-Resolution Flattening
-  const handleSaveFile = useCallback(async () => {
-    if (!loadedPdf) return;
-
-    try {
-      const defaultName = loadedPdf.fileName.replace(/\.pdf$/i, '') + '_redacted.pdf';
-      const outputPath = await save({
-        filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
-        defaultPath: defaultName,
+  const handlePickRepairFile = useCallback(async () => {
+    const activeSource = primarySource || Object.values(session.sources)[0];
+    if (activeSource?.filePath) {
+      setRepairTarget({
+        filePath: activeSource.filePath,
+        displayName: activeSource.displayName,
+        mode: 'replace',
+        stage: 'offer',
+        busy: false,
+        error: null,
       });
-
-      if (!outputPath) return;
-
-      setIsSaving(true);
-
-      // 1. 가림 처리가 있는 페이지를 300 DPI 고해상도 이미지로 변환(Flattening)
-      const uniqueRedactedPages = Array.from(new Set(redactions.map((r) => r.page)));
-      const flattenedPages: Array<{
-        page: number;
-        image_data: string;
-        width_pts: number;
-        height_pts: number;
-      }> = [];
-
-      const manager = docManagerRef.current;
-      if (manager && uniqueRedactedPages.length > 0) {
-        for (const pageNum of uniqueRedactedPages) {
-          const pageRedactions = redactions.filter((r) => r.page === pageNum);
-          const flResult = await manager.renderFlattenedRedactedPage(pageNum, pageRedactions, 2.0);
-          flattenedPages.push({
-            page: pageNum,
-            image_data: flResult.imageData,
-            width_pts: flResult.widthPts,
-            height_pts: flResult.heightPts,
-          });
-        }
-      }
-
-      const rustRedactions = redactions.map((r) => ({
-        id: r.id,
-        page: r.page,
-        x: r.pdfX,
-        y: r.pdfY,
-        width: r.pdfWidth,
-        height: r.pdfHeight,
-        style: r.style,
-        image_data: r.imageData || null,
-      }));
-
-      await invoke('cmd_pdf_apply_redactions', {
-        inputPath: loadedPdf.filePath,
-        outputPath,
-        redactions: rustRedactions,
-        flattenedPages: flattenedPages.length > 0 ? flattenedPages : null,
-      });
-
-      setIsSaving(false);
-      setNotification({
-        type: 'success',
-        message: `가림 처리가 적용된 PDF가 저장되었습니다:\n${outputPath}`,
-      });
-    } catch (err: any) {
-      setIsSaving(false);
-      console.error('Save failed:', err);
-      setNotification({
-        type: 'error',
-        message: `저장 실패: ${err?.toString() || '알 수 없는 오류'}`,
-      });
+      return;
     }
-  }, [loadedPdf, redactions]);
-
-  // Close & clear loaded PDF
-  const handleCloseFile = useCallback(() => {
-    setLoadedPdf(null);
-    setTotalPages(1);
-    setCurrentPage(1);
-    setRedactions([]);
-    docManagerRef.current?.destroy();
-    docManagerRef.current = null;
-    setNotification({
-      type: 'success',
-      message: '열려 있던 PDF 문서를 닫았습니다. 새로운 PDF 파일을 열어주세요.',
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
     });
-  }, []);
+    if (!selected || Array.isArray(selected)) return;
+    setRepairTarget({
+      filePath: selected,
+      displayName: selected.split(/[/\\]/).pop() || selected,
+      mode: 'replace',
+      stage: 'offer',
+      busy: false,
+      error: null,
+    });
+  }, [primarySource, session.sources]);
 
-  // 용량 최적화 모달 열기
-  const handleCompressFile = useCallback(() => {
-    if (!loadedPdf) return;
-    setCompressOpen(true);
-  }, [loadedPdf]);
-
-  // Execute PDF compression with uncommitted redactions preserved
-  const handleExecuteCompress = useCallback(
-    async (outputPath: string, level: number) => {
-      if (!loadedPdf) throw new Error('불러온 문서가 없습니다.');
-
-      // 1. Flatten pages that have redactions to high-resolution raster images
-      const uniqueRedactedPages = Array.from(new Set(redactions.map((r) => r.page)));
-      const flattenedPages: Array<{
-        page: number;
-        image_data: string;
-        width_pts: number;
-        height_pts: number;
-      }> = [];
-
-      const manager = docManagerRef.current;
-      if (manager && uniqueRedactedPages.length > 0) {
-        for (const pageNum of uniqueRedactedPages) {
-          const pageRedactions = redactions.filter((r) => r.page === pageNum);
-          const flResult = await manager.renderFlattenedRedactedPage(pageNum, pageRedactions, 2.0);
-          flattenedPages.push({
-            page: pageNum,
-            image_data: flResult.imageData,
-            width_pts: flResult.widthPts,
-            height_pts: flResult.heightPts,
-          });
-        }
+  const handleUnlockSubmit = useCallback(
+    async (password: string) => {
+      if (!unlockTarget) return;
+      const res = await unlockFile(unlockTarget.filePath, password, unlockTarget.mode);
+      setUnlockTarget(null);
+      if (unlockTarget.mode === 'replace') {
+        setScale(1.0);
+        setSelectedRedactionId(null);
+        setActiveTab('viewer');
       }
-
-      const rustRedactions = redactions.map((r) => ({
-        id: r.id,
-        page: r.page,
-        x: r.pdfX,
-        y: r.pdfY,
-        width: r.pdfWidth,
-        height: r.pdfHeight,
-        style: r.style,
-        image_data: r.imageData || null,
-      }));
-
-      const r: any = await invoke('cmd_compress_pdf', {
-        inputPath: loadedPdf.filePath,
-        level,
-        outputPath,
-        redactions: rustRedactions.length > 0 ? rustRedactions : null,
-        flattenedPages: flattenedPages.length > 0 ? flattenedPages : null,
-      });
-
-      return r;
+      const warnText = res.warnings.length > 0 ? `\n${res.warnings.join('\n')}` : '';
+      setNotification({ type: 'success', message: `${res.addedPages}페이지를 불러왔습니다.${warnText}` });
     },
-    [loadedPdf, redactions]
+    [unlockTarget, unlockFile]
   );
 
+  const handleRepairStart = useCallback(async () => {
+    if (!repairTarget) return;
+    setRepairTarget((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
+    try {
+      const { report } = await repairFile(repairTarget.filePath, repairTarget.mode);
+      if (repairTarget.mode === 'replace') {
+        setScale(1.0);
+        setSelectedRedactionId(null);
+        setActiveTab('viewer');
+      }
+      setRepairTarget((prev) => (prev ? { ...prev, stage: 'report', report, busy: false } : prev));
+    } catch (e: any) {
+      setRepairTarget((prev) =>
+        prev
+          ? {
+              ...prev,
+              busy: false,
+              error:
+                e?.code === 'unrecoverablePdf'
+                  ? `복구할 수 없는 파일입니다. ${e?.message ?? ''}`
+                  : `복구 실패: ${e?.message ?? String(e)}`,
+            }
+          : prev
+      );
+    }
+  }, [repairTarget, repairFile]);
 
-  // Cross-platform keyboard shortcuts (Cmd on Mac, Ctrl on Win/Linux)
+  const renderFlattenedPage = useCallback(
+    async (page: SessionPage) => {
+      const manager = await docManagersRef.current.ensureLoaded(page.sourceId);
+      return await manager.renderFlattenedRedactedPage(
+        page.sourcePageIndex,
+        page.redactions,
+        2.0
+      );
+    },
+    [docManagersRef]
+  );
+
+  const getPageSizePt = useCallback(
+    async (page: SessionPage) => {
+      const manager = await docManagersRef.current.ensureLoaded(page.sourceId);
+      const pdfPage = await manager.getPage(page.sourcePageIndex);
+      const rot = (pdfPage.rotate + page.rotation) % 360;
+      const vp = pdfPage.getViewport({ scale: 1.0, rotation: rot });
+      const w = page.cropBox ? vp.width * (page.rotation === 90 || page.rotation === 270 ? page.cropBox.height : page.cropBox.width) : vp.width;
+      const h = page.cropBox ? vp.height * (page.rotation === 90 || page.rotation === 270 ? page.cropBox.width : page.cropBox.height) : vp.height;
+      return { width: w, height: h };
+    },
+    [docManagersRef]
+  );
+
+  const handleSavePages = useCallback(
+    async (targetPages: SessionPage[], defaultSuffix: string) => {
+      if (targetPages.length === 0) return;
+      try {
+        const base = (primarySource?.displayName ?? 'document.pdf').replace(/\.[^./\\]+$/, '');
+        const outputPath = await save({
+          filters: [{ name: 'PDF Documents', extensions: ['pdf'] }],
+          defaultPath: `${base}${defaultSuffix}.pdf`,
+        });
+        if (!outputPath) return;
+
+        setIsSaving(true);
+        const report = await buildAndExportPdf(session, {
+          pages: targetPages,
+          outputPath,
+          renderFlattenedPage,
+          getPageSizePt,
+        });
+        markSaved();
+        setIsSaving(false);
+        setNotification({
+          type: 'success',
+          message: `PDF가 저장되었습니다 (${targetPages.length}페이지).`,
+          detail: report.outputPath,
+        });
+      } catch (err: any) {
+        setIsSaving(false);
+        setNotification({
+          type: 'error',
+          message: `저장 실패: ${err?.message || String(err)}`,
+        });
+      }
+    },
+    [primarySource, session, renderFlattenedPage, markSaved]
+  );
+
+  const handleSaveFile = useCallback(async () => {
+    const suffix = totalRedactionsCount > 0 ? '_redacted' : '_edited';
+    await handleSavePages(session.pages, suffix);
+  }, [handleSavePages, session.pages, totalRedactionsCount]);
+
+  const handleExtractSelected = useCallback(async () => {
+    const selected = session.pages.filter((p) => p.selected);
+    await handleSavePages(selected, '_extracted');
+  }, [handleSavePages, session.pages]);
+
+  const handleExportSplitByBreaks = useCallback(async () => {
+    if (session.pages.length === 0) return;
+    const groups: SessionPage[][] = [];
+    let currentGroup: SessionPage[] = [];
+    for (let i = 0; i < session.pages.length; i++) {
+      currentGroup.push(session.pages[i]);
+      if (session.pages[i].isSplitBreak || i === session.pages.length - 1) {
+        groups.push(currentGroup);
+        currentGroup = [];
+      }
+    }
+    if (groups.length <= 1) return;
+
+    try {
+      const outputDir = await open({
+        directory: true,
+        multiple: false,
+        title: '분할 PDF 파일을 저장할 폴더 선택',
+      });
+      if (!outputDir || Array.isArray(outputDir)) return;
+
+      setIsSaving(true);
+      const baseName = primarySource?.displayName ?? 'document.pdf';
+      const result = await buildAndExportSplitPdfs(session, groups, {
+        outputDir,
+        baseName,
+        renderFlattenedPage,
+        getPageSizePt,
+      });
+      markSaved();
+      setIsSaving(false);
+      setNotification({
+        type: 'success',
+        message: `${result.files.length}개의 분할 PDF 문서가 저장되었습니다.`,
+        detail: result.files[0]?.outputPath,
+      });
+    } catch (err: any) {
+      setIsSaving(false);
+      setNotification({
+        type: 'error',
+        message: `분할 내보내기 실패: ${err?.message || String(err)}`,
+      });
+    }
+  }, [session, primarySource, renderFlattenedPage, markSaved]);
+
+  const handleExecuteCompress = useCallback(
+    async (outputPath: string, level: number) => {
+      const report = await buildAndExportPdf(session, {
+        compression: { level },
+        outputPath,
+        renderFlattenedPage,
+        getPageSizePt,
+      });
+      markSaved();
+      return report;
+    },
+    [session, renderFlattenedPage, markSaved]
+  );
+
+  // Keyboard shortcuts gated on active modal and non-editable focus target.
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (anyModalOpen || isSaving) return;
+
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
       const isCmdOrCtrl = e.metaKey || e.ctrlKey;
 
       if (isCmdOrCtrl && e.key.toLowerCase() === 'o') {
         e.preventDefault();
-        handleOpenFile();
+        void handleOpenFileDialog();
       } else if (isCmdOrCtrl && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        handleSaveFile();
-      } else if (isCmdOrCtrl && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        setRedactions((prev) => prev.slice(0, -1));
-      } else if (isCmdOrCtrl && (e.key === '=' || e.key === '+')) {
-        e.preventDefault();
-        setScale((prev) => Math.min(4.0, prev + 0.15));
-      } else if (isCmdOrCtrl && e.key === '-') {
-        e.preventDefault();
-        setScale((prev) => Math.max(0.3, prev - 0.15));
-      } else if (isCmdOrCtrl && e.key === '0') {
-        e.preventDefault();
-        setScale(1.0);
-      } else if (!isCmdOrCtrl && (e.key === 'ArrowLeft' || e.key === 'PageUp')) {
-        setCurrentPage((prev) => Math.max(1, prev - 1));
-      } else if (!isCmdOrCtrl && (e.key === 'ArrowRight' || e.key === 'PageDown')) {
-        setCurrentPage((prev) => Math.min(totalPages, prev + 1));
-      } else if (!isCmdOrCtrl && (e.target as HTMLElement).tagName !== 'INPUT') {
-        if (e.key.toLowerCase() === 'm') setMode('mosaic');
-        else if (e.key.toLowerCase() === 'b') setMode('blackout');
-        else if (e.key.toLowerCase() === 'w') setMode('whiteout');
-        else if (e.key.toLowerCase() === 'h') setMode('hand');
+        void handleSaveFile();
+      } else if (activeTab === 'viewer' && !isEditable) {
+        if (isCmdOrCtrl && e.key.toLowerCase() === 'z' && e.shiftKey) {
+          e.preventDefault();
+          redo();
+        } else if (isCmdOrCtrl && e.key.toLowerCase() === 'z') {
+          e.preventDefault();
+          undo();
+        } else if (isCmdOrCtrl && (e.key === '=' || e.key === '+')) {
+          e.preventDefault();
+          setScale((prev) => Math.min(4.0, prev + 0.15));
+        } else if (isCmdOrCtrl && e.key === '-') {
+          e.preventDefault();
+          setScale((prev) => Math.max(0.3, prev - 0.15));
+        } else if (isCmdOrCtrl && e.key === '0') {
+          e.preventDefault();
+          setScale(1.0);
+        } else if (!isCmdOrCtrl && (e.key === 'ArrowLeft' || e.key === 'PageUp')) {
+          navigateByIndex(activePageNumber - 1);
+        } else if (!isCmdOrCtrl && (e.key === 'ArrowRight' || e.key === 'PageDown')) {
+          navigateByIndex(activePageNumber + 1);
+        } else if (!isCmdOrCtrl) {
+          if (e.key.toLowerCase() === 'm') setMode('mosaic');
+          else if (e.key.toLowerCase() === 'b') setMode('blackout');
+          else if (e.key.toLowerCase() === 'w') setMode('whiteout');
+          else if (e.key.toLowerCase() === 'h') setMode('hand');
+        }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleOpenFile, handleSaveFile, totalPages]);
+  }, [
+    anyModalOpen,
+    isSaving,
+    activeTab,
+    activePageNumber,
+    handleOpenFileDialog,
+    handleSaveFile,
+    undo,
+    redo,
+    navigateByIndex,
+  ]);
 
-  const handlePageChange = (page: number) => {
-    if (page >= 1 && page <= totalPages) {
-      setCurrentPage(page);
-    }
-  };
-
-  const handleFitWidth = () => {
-    setScale(1.25);
-  };
-
-  const handleFitPage = () => {
-    setScale(0.85);
-  };
-
-  const handleAddRedaction = (item: RedactionItem) => {
-    setRedactions((prev) => [...prev, item]);
-    setSelectedRedactionId(item.id);
-  };
-
-  const handleUpdateRedaction = (id: string, updates: Partial<Pick<RedactionItem, 'normX' | 'normY' | 'normWidth' | 'normHeight' | 'blockSize'>> & { imageData?: string }) => {
-    setRedactions((prev) => prev.map((r) => (r.id === id ? { ...r, ...updates } : r)));
-  };
-
-  const handleRemoveRedaction = (id: string) => {
-    setRedactions((prev) => prev.filter((r) => r.id !== id));
-    if (selectedRedactionId === id) setSelectedRedactionId(null);
-  };
-
-  const handleClearPageRedactions = (page: number) => {
-    setRedactions((prev) => prev.filter((r) => r.page !== page));
-    setSelectedRedactionId(null);
-  };
-
-  const handleClearAllRedactions = () => {
-    setRedactions([]);
-    setSelectedRedactionId(null);
-  };
-
-  const handleSelectRedaction = (id: string | null) => {
-    setSelectedRedactionId(id);
-  };
+  const activeDocManager = activePage
+    ? docManagersRef.current.get(activePage.sourceId)
+    : null;
 
   return (
     <div className="flex flex-col h-screen w-screen bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-gray-100 overflow-hidden font-sans relative">
-      {/* Top Navbar */}
       <Navbar
         activeTab={activeTab}
         setActiveTab={setActiveTab}
@@ -337,63 +546,120 @@ export default function App() {
         setIsDark={setIsDark}
       />
 
-      {/* Main Body per Tab */}
       <div className={`flex-1 flex flex-col min-h-0 ${activeTab === 'viewer' ? '' : 'hidden'}`}>
-        {/* Viewer Toolbar */}
         <Toolbar
-          onOpenFile={() => handleOpenFile()}
+          onOpenFile={handleOpenFileDialog}
           onSaveFile={handleSaveFile}
-          onCompressFile={handleCompressFile}
-          onCloseFile={handleCloseFile}
-          currentPage={currentPage}
-          totalPages={totalPages}
-          onPageChange={handlePageChange}
+          onCompressFile={() => setCompressOpen(true)}
+          onProtect={() => setProtectOpen(true)}
+          onUnlockFile={() => void handleOpenFileDialog()}
+          onRepairFile={() => void handlePickRepairFile()}
+          onOpenWatermark={() => setWatermarkOpen(true)}
+          onOpenPageNumbers={() => setPageNumbersOpen(true)}
+          onOpenSignature={() => setSignatureOpen(true)}
+          onOpenExportJpg={() => setExportJpgOpen(true)}
+          onOpenCompare={() => setCompareState({ open: true })}
+          protectActive={!!session.protect}
+          watermarkActive={!!session.watermark}
+          pageNumbersActive={!!session.pageNumbers}
+          onCloseFile={() => {
+            if (
+              session.dirty &&
+              !window.confirm('저장하지 않은 편집 내용이 있습니다. 문서를 닫으시겠습니까?')
+            ) {
+              return;
+            }
+            closeSession();
+            setSelectedRedactionId(null);
+          }}
+          onUndo={undo}
+          onRedo={redo}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          currentPage={activePageNumber}
+          totalPages={session.pages.length}
+          onPageChange={navigateByIndex}
           scale={scale}
           onScaleChange={setScale}
-          onFitWidth={handleFitWidth}
-          onFitPage={handleFitPage}
+          onFitWidth={() => setScale(1.25)}
+          onFitPage={() => setScale(0.85)}
           mode={mode}
           onModeChange={setMode}
           blockSize={blockSize}
           onBlockSizeChange={setBlockSize}
-          redactionsCount={redactions.length}
+          redactionsCount={totalRedactionsCount}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
           isSaving={isSaving}
-          hasDocument={!!loadedPdf}
+          hasDocument={session.pages.length > 0}
         />
 
-        {/* Viewer Content + Sidebar */}
         <div className="flex-1 flex min-h-0 relative">
           <PdfViewer
-            docManager={docManagerRef.current}
-            currentPage={currentPage}
-            totalPages={totalPages}
-            onPageChange={handlePageChange}
+            docManager={activeDocManager}
+            activePage={activePage}
+            currentPageNumber={activePageNumber}
+            totalPages={session.pages.length}
+            onPageChange={navigateByIndex}
             scale={scale}
             mode={mode}
             blockSize={blockSize}
-            redactions={redactions}
+            hasDigitalSignature={anySourceHasSignature}
+            watermark={session.watermark}
+            pageNumbers={session.pageNumbers}
+            signatureAssets={session.signatureAssets}
             selectedRedactionId={selectedRedactionId}
-            onAddRedaction={handleAddRedaction}
-            onUpdateRedaction={handleUpdateRedaction}
-            onRemoveRedaction={handleRemoveRedaction}
-            onSelectRedaction={handleSelectRedaction}
-            onOpenFile={() => handleOpenFile()}
-            hasDocument={!!loadedPdf}
+            onAddRedaction={(item) => {
+              if (!activePage) return;
+              addRedaction(activePage.pageId, item);
+              setSelectedRedactionId(item.id);
+            }}
+            onUpdateRedaction={(id, updates) => {
+              if (!activePage) return;
+              updateRedaction(activePage.pageId, id, updates);
+            }}
+            onRemoveRedaction={(id) => {
+              if (!activePage) return;
+              removeRedaction(activePage.pageId, id);
+              if (selectedRedactionId === id) setSelectedRedactionId(null);
+            }}
+            onSelectRedaction={setSelectedRedactionId}
+            onChangeCropBox={(rect) => {
+              if (!activePage) return;
+              setPageCropBox(activePage.pageId, rect);
+            }}
+            onUpdateSignature={(sigId, rect) => {
+              if (!activePage) return;
+              updateSignature(activePage.pageId, sigId, rect);
+            }}
+            onRemoveSignature={(sigId) => {
+              if (!activePage) return;
+              removeSignature(activePage.pageId, sigId);
+            }}
+            onOpenFile={handleOpenFileDialog}
+            hasDocument={session.pages.length > 0}
           />
 
-          <RedactionSidebar
+          <EditInspectorSidebar
             open={sidebarOpen}
             onClose={() => setSidebarOpen(false)}
-            redactions={redactions}
-            currentPage={currentPage}
+            session={session}
+            activePageId={activePage?.pageId}
             selectedRedactionId={selectedRedactionId}
-            onNavigatePage={handlePageChange}
-            onSelectRedaction={handleSelectRedaction}
-            onRemoveRedaction={handleRemoveRedaction}
-            onClearPageRedactions={handleClearPageRedactions}
-            onClearAllRedactions={handleClearAllRedactions}
+            onSelectPage={setActivePageId}
+            onSelectRedaction={setSelectedRedactionId}
+            onRemoveRedaction={(pageId, redactionId) => {
+              removeRedaction(pageId, redactionId);
+              if (selectedRedactionId === redactionId) setSelectedRedactionId(null);
+            }}
+            onClearPageRedactions={(pageId) => {
+              clearPageRedactions(pageId);
+              setSelectedRedactionId(null);
+            }}
+            onClearAllRedactions={() => {
+              clearAllRedactions();
+              setSelectedRedactionId(null);
+            }}
           />
         </div>
       </div>
@@ -407,7 +673,33 @@ export default function App() {
               </div>
             }
           >
-            <PageManagerTab />
+            <PageManagerTab
+              session={session}
+              onAddFiles={(paths) => handleOpenPaths(paths, 'append')}
+              onReorderPages={reorderPages}
+              onMovePage={movePage}
+              onRotatePage={rotatePage}
+              onRotateAll={rotateAllPages}
+              onReverseOrder={reversePages}
+              onToggleSplitBreak={toggleSplitBreak}
+              onToggleSelectPage={toggleSelectPage}
+              onSelectAllPages={selectAllPages}
+              onRemovePage={(pageId) =>
+                removePage(pageId, () =>
+                  window.confirm('이 페이지에 편집 내용이 있습니다. 삭제하시겠습니까?')
+                )
+              }
+              onClearAll={() =>
+                clearAllPages(() =>
+                  window.confirm('편집 내용이 있는 페이지가 포함되어 있습니다. 모두 비우시겠습니까?')
+                )
+              }
+              onExportMerged={() => handleSavePages(session.pages, '_organized')}
+              onExtractSelected={handleExtractSelected}
+              onExportSplitByBreaks={handleExportSplitByBreaks}
+              onOpenExportJpg={() => setExportJpgOpen(true)}
+              isExporting={isSaving}
+            />
           </Suspense>
         </div>
       )}
@@ -426,15 +718,13 @@ export default function App() {
         </div>
       )}
 
-
-      {loadedPdf && compressOpen && (
+      {session.pages.length > 0 && compressOpen && (
         <Suspense fallback={null}>
           <CompressModal
             open={compressOpen}
-            inputPath={loadedPdf.filePath}
-            inputName={loadedPdf.fileName}
-            inputSize={loadedPdf.fileSize}
-            redactionsCount={redactions.length}
+            inputName={primarySource?.displayName ?? 'document.pdf'}
+            inputSize={totalInputBytes}
+            redactionsCount={totalRedactionsCount}
             onCompress={handleExecuteCompress}
             onClose={() => setCompressOpen(false)}
             onDone={(r) => {
@@ -444,26 +734,106 @@ export default function App() {
                 if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB';
                 return bytes + ' B';
               };
-              const prefix = redactions.length > 0 ? '가림 처리 및 ' : '';
+              const prefix = totalRedactionsCount > 0 ? '가림 처리 및 ' : '';
               const msg =
-                r.reduction_percent > 0
-                  ? `${prefix}용량 최적화 완료: ${fmt(r.original_size)} → ${fmt(r.compressed_size)} (${r.reduction_percent.toFixed(1)}% 절감)`
-                  : `${prefix}용량 최적화 완료: 이미 최적화된 파일입니다 (${fmt(r.compressed_size)}).`;
+                r.reductionPercent > 0
+                  ? `${prefix}용량 최적화 완료: ${fmt(r.inputBytes)} → ${fmt(r.outputBytes)} (${r.reductionPercent.toFixed(1)}% 절감)`
+                  : `${prefix}용량 최적화 완료: 이미 최적화된 파일입니다 (${fmt(r.outputBytes)}).`;
               setNotification({
                 type: 'success',
-                message: `${msg}\n${r.output_path}`,
+                message: msg,
+                detail: r.outputPath,
               });
             }}
           />
         </Suspense>
       )}
 
+      <UnlockModal
+        open={!!unlockTarget}
+        displayName={unlockTarget?.displayName ?? ''}
+        onSubmit={handleUnlockSubmit}
+        onClose={() => setUnlockTarget(null)}
+      />
 
-      {/* Floating Notification Toast */}
+      <RepairReportModal
+        open={!!repairTarget}
+        displayName={repairTarget?.displayName ?? ''}
+        stage={repairTarget?.stage ?? 'offer'}
+        message={repairTarget?.message}
+        report={repairTarget?.report}
+        busy={repairTarget?.busy ?? false}
+        error={repairTarget?.error}
+        onRepair={() => void handleRepairStart()}
+        onClose={() => setRepairTarget(null)}
+      />
+
+      <ProtectModal
+        open={protectOpen}
+        current={session.protect}
+        onApply={setProtectRule}
+        onClose={() => setProtectOpen(false)}
+      />
+
+      <WatermarkModal
+        open={watermarkOpen}
+        current={session.watermark}
+        onApply={setWatermark}
+        onClose={() => setWatermarkOpen(false)}
+      />
+
+      <PageNumbersModal
+        open={pageNumbersOpen}
+        totalPages={session.pages.length}
+        current={session.pageNumbers}
+        onApply={setPageNumbers}
+        onClose={() => setPageNumbersOpen(false)}
+      />
+
+      <SignatureModal
+        open={signatureOpen}
+        onInsert={(asset) => {
+          if (!activePage) return;
+          addSignature(activePage.pageId, asset, {
+            x: 0.35,
+            y: 0.72,
+            width: 0.3,
+            height: 0.12,
+          });
+          setMode('sign');
+        }}
+        onClose={() => setSignatureOpen(false)}
+      />
+
+      <ExportJpgModal
+        open={exportJpgOpen}
+        session={session}
+        docManagers={docManagersRef.current}
+        defaultStem={primarySource?.displayName ?? 'document.pdf'}
+        onClose={() => setExportJpgOpen(false)}
+        onDone={(count, firstPath) => {
+          setExportJpgOpen(false);
+          setNotification({
+            type: 'success',
+            message: `${count}개의 JPG 파일을 저장했습니다.`,
+            detail: firstPath,
+          });
+        }}
+      />
+
+      <CompareModal
+        open={compareState.open}
+        session={session}
+        docManagers={docManagersRef.current}
+        initialFileBPath={compareState.initialFileB}
+        onClose={() => setCompareState({ open: false })}
+      />
+
       {notification && (
         <Toast
           type={notification.type}
           message={notification.message}
+          detail={notification.detail}
           onClose={() => setNotification(null)}
         />
       )}
