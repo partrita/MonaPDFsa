@@ -8,7 +8,7 @@ export interface TechEntry {
 
 export const APP_INFO = {
   name: 'MonaPDFsa',
-  version: '0.2.3',
+  version: '0.3.0',
   license: 'MIT',
   author: 'Taeyoon Kim',
   github: 'https://github.com/partrita/MonaPDFsa',
