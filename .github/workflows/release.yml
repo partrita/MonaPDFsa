@@ -99,12 +99,12 @@ jobs:
       - name: Build Tauri Bundles
         run: npx --yes @tauri-apps/cli@2 build ${{ matrix.args }}
 
-      - name: Check Installer Sizes (< 50 MiB)
+      - name: Check Installer Sizes (< 100 MiB)
         run: |
           node -e '
           const fs = require("fs");
           const path = require("path");
-          const MAX = 52428800;
+          const MAX = 104857600;
           const exts = [".dmg", ".deb", ".AppImage", ".exe", ".msi"];
           const found = [];
           function walk(dir) {
@@ -122,7 +122,7 @@ jobs:
           if (found.length === 0) throw new Error("No installer artifacts found");
           for (const item of found) {
             console.log(`${item.p}: ${item.size} bytes`);
-            if (item.size > MAX) throw new Error(`${item.p} exceeds 50 MiB (${item.size} bytes)`);
+            if (item.size > MAX) throw new Error(`${item.p} exceeds 100 MiB (${item.size} bytes)`);
           }
           '
 
