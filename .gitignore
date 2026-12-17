@@ -43,3 +43,4 @@ pnpm-debug.log*
 skills-lock.json
 examples/*_redacted.pdf
 egm_lite_*.md
+docs/
