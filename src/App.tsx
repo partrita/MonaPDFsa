@@ -1,22 +1,14 @@
-import { lazy, Suspense, useState, useEffect, useCallback, useMemo } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Navbar, ActiveTab } from './components/Navbar';
 import { Toolbar } from './components/Toolbar';
 import { PdfViewer } from './components/PdfViewer';
 import { EditInspectorSidebar } from './components/EditInspectorSidebar';
 import { Toast } from './components/Toast';
-import { UnlockModal } from './components/UnlockModal';
-import { RepairReportModal } from './components/RepairReportModal';
-import { ProtectModal } from './components/ProtectModal';
-import { WatermarkModal } from './components/WatermarkModal';
-import { PageNumbersModal } from './components/PageNumbersModal';
-import { SignatureModal } from './components/SignatureModal';
-import { ExportJpgModal } from './components/ExportJpgModal';
-import { CompareModal } from './components/CompareModal';
 import { RedactionMode, SessionPage, RepairReport } from './types';
 import { useDocumentSession } from './hooks/useDocumentSession';
-import { buildAndExportPdf, buildAndExportSplitPdfs } from './utils/exportPlanBuilder';
 
 const PageManagerTab = lazy(() =>
   import('./components/PageManagerTab').then((m) => ({ default: m.PageManagerTab }))
@@ -26,6 +18,30 @@ const AboutTab = lazy(() =>
 );
 const CompressModal = lazy(() =>
   import('./components/CompressModal').then((m) => ({ default: m.CompressModal }))
+);
+const UnlockModal = lazy(() =>
+  import('./components/UnlockModal').then((m) => ({ default: m.UnlockModal }))
+);
+const RepairReportModal = lazy(() =>
+  import('./components/RepairReportModal').then((m) => ({ default: m.RepairReportModal }))
+);
+const ProtectModal = lazy(() =>
+  import('./components/ProtectModal').then((m) => ({ default: m.ProtectModal }))
+);
+const WatermarkModal = lazy(() =>
+  import('./components/WatermarkModal').then((m) => ({ default: m.WatermarkModal }))
+);
+const PageNumbersModal = lazy(() =>
+  import('./components/PageNumbersModal').then((m) => ({ default: m.PageNumbersModal }))
+);
+const SignatureModal = lazy(() =>
+  import('./components/SignatureModal').then((m) => ({ default: m.SignatureModal }))
+);
+const ExportJpgModal = lazy(() =>
+  import('./components/ExportJpgModal').then((m) => ({ default: m.ExportJpgModal }))
+);
+const CompareModal = lazy(() =>
+  import('./components/CompareModal').then((m) => ({ default: m.CompareModal }))
 );
 
 const SUPPORTED_DROP_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg']);
@@ -125,6 +141,18 @@ export default function App() {
     detail?: string;
   } | null>(null);
 
+  // Reveal window after first React commit (avoid rAF throttling while hidden).
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      try {
+        void getCurrentWindow().show().catch(() => {});
+      } catch {
+        // Ignore when running outside Tauri (e.g. vite dev/preview).
+      }
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, []);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
@@ -197,7 +225,22 @@ export default function App() {
     [openFiles, session.dirty]
   );
 
-  // Root Tauri v2 drag-and-drop listener.
+  const dragDropRef = useRef({
+    activeTab,
+    anyModalOpen,
+    isSaving,
+    pagesLength: session.pages.length,
+    handleOpenPaths,
+  });
+  dragDropRef.current = {
+    activeTab,
+    anyModalOpen,
+    isSaving,
+    pagesLength: session.pages.length,
+    handleOpenPaths,
+  };
+
+  // Root Tauri v2 drag-and-drop listener (registered once on mount).
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
@@ -205,7 +248,8 @@ export default function App() {
     void getCurrentWebview()
       .onDragDropEvent((event) => {
         if (disposed || event.payload.type !== 'drop') return;
-        if (anyModalOpen || isSaving) return;
+        const latest = dragDropRef.current;
+        if (latest.anyModalOpen || latest.isSaving) return;
 
         const paths = event.payload.paths;
         if (!paths || paths.length === 0) return;
@@ -219,10 +263,10 @@ export default function App() {
           return;
         }
 
-        const dropMode = activeTab === 'organizer' ? 'append' : 'replace';
+        const dropMode = latest.activeTab === 'organizer' ? 'append' : 'replace';
         if (
           dropMode === 'replace' &&
-          session.pages.length > 0 &&
+          latest.pagesLength > 0 &&
           valid.length === 1 &&
           valid[0].toLowerCase().endsWith('.pdf')
         ) {
@@ -234,7 +278,7 @@ export default function App() {
             return;
           }
         }
-        void handleOpenPaths(valid, dropMode);
+        void latest.handleOpenPaths(valid, dropMode);
       })
       .then((fn) => {
         if (disposed) fn();
@@ -246,7 +290,7 @@ export default function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [activeTab, anyModalOpen, isSaving, handleOpenPaths]);
+  }, []);
 
   const handleOpenFileDialog = useCallback(async () => {
     try {
@@ -376,7 +420,8 @@ export default function App() {
         if (!outputPath) return;
 
         setIsSaving(true);
-        const report = await buildAndExportPdf(session, {
+        const { buildAndExportPdf } = await import('./utils/exportPlanBuilder');
+      const report = await buildAndExportPdf(session, {
           pages: targetPages,
           outputPath,
           renderFlattenedPage,
@@ -433,6 +478,7 @@ export default function App() {
 
       setIsSaving(true);
       const baseName = primarySource?.displayName ?? 'document.pdf';
+      const { buildAndExportSplitPdfs } = await import('./utils/exportPlanBuilder');
       const result = await buildAndExportSplitPdfs(session, groups, {
         outputDir,
         baseName,
@@ -457,6 +503,7 @@ export default function App() {
 
   const handleExecuteCompress = useCallback(
     async (outputPath: string, level: number) => {
+      const { buildAndExportPdf } = await import('./utils/exportPlanBuilder');
       const report = await buildAndExportPdf(session, {
         compression: { level },
         outputPath,
@@ -749,85 +796,103 @@ export default function App() {
         </Suspense>
       )}
 
-      <UnlockModal
-        open={!!unlockTarget}
-        displayName={unlockTarget?.displayName ?? ''}
-        onSubmit={handleUnlockSubmit}
-        onClose={() => setUnlockTarget(null)}
-      />
+      <Suspense fallback={null}>
+        {!!unlockTarget && (
+          <UnlockModal
+            open={true}
+            displayName={unlockTarget.displayName}
+            onSubmit={handleUnlockSubmit}
+            onClose={() => setUnlockTarget(null)}
+          />
+        )}
 
-      <RepairReportModal
-        open={!!repairTarget}
-        displayName={repairTarget?.displayName ?? ''}
-        stage={repairTarget?.stage ?? 'offer'}
-        message={repairTarget?.message}
-        report={repairTarget?.report}
-        busy={repairTarget?.busy ?? false}
-        error={repairTarget?.error}
-        onRepair={() => void handleRepairStart()}
-        onClose={() => setRepairTarget(null)}
-      />
+        {!!repairTarget && (
+          <RepairReportModal
+            open={true}
+            displayName={repairTarget.displayName}
+            stage={repairTarget.stage}
+            message={repairTarget.message}
+            report={repairTarget.report}
+            busy={repairTarget.busy}
+            error={repairTarget.error}
+            onRepair={() => void handleRepairStart()}
+            onClose={() => setRepairTarget(null)}
+          />
+        )}
 
-      <ProtectModal
-        open={protectOpen}
-        current={session.protect}
-        onApply={setProtectRule}
-        onClose={() => setProtectOpen(false)}
-      />
+        {protectOpen && (
+          <ProtectModal
+            open={true}
+            current={session.protect}
+            onApply={setProtectRule}
+            onClose={() => setProtectOpen(false)}
+          />
+        )}
 
-      <WatermarkModal
-        open={watermarkOpen}
-        current={session.watermark}
-        onApply={setWatermark}
-        onClose={() => setWatermarkOpen(false)}
-      />
+        {watermarkOpen && (
+          <WatermarkModal
+            open={true}
+            current={session.watermark}
+            onApply={setWatermark}
+            onClose={() => setWatermarkOpen(false)}
+          />
+        )}
 
-      <PageNumbersModal
-        open={pageNumbersOpen}
-        totalPages={session.pages.length}
-        current={session.pageNumbers}
-        onApply={setPageNumbers}
-        onClose={() => setPageNumbersOpen(false)}
-      />
+        {pageNumbersOpen && (
+          <PageNumbersModal
+            open={true}
+            totalPages={session.pages.length}
+            current={session.pageNumbers}
+            onApply={setPageNumbers}
+            onClose={() => setPageNumbersOpen(false)}
+          />
+        )}
 
-      <SignatureModal
-        open={signatureOpen}
-        onInsert={(asset) => {
-          if (!activePage) return;
-          addSignature(activePage.pageId, asset, {
-            x: 0.35,
-            y: 0.72,
-            width: 0.3,
-            height: 0.12,
-          });
-          setMode('sign');
-        }}
-        onClose={() => setSignatureOpen(false)}
-      />
+        {signatureOpen && (
+          <SignatureModal
+            open={true}
+            onInsert={(asset) => {
+              if (!activePage) return;
+              addSignature(activePage.pageId, asset, {
+                x: 0.35,
+                y: 0.72,
+                width: 0.3,
+                height: 0.12,
+              });
+              setMode('sign');
+            }}
+            onClose={() => setSignatureOpen(false)}
+          />
+        )}
 
-      <ExportJpgModal
-        open={exportJpgOpen}
-        session={session}
-        docManagers={docManagersRef.current}
-        defaultStem={primarySource?.displayName ?? 'document.pdf'}
-        onClose={() => setExportJpgOpen(false)}
-        onDone={(count, firstPath) => {
-          setExportJpgOpen(false);
-          setNotification({
-            type: 'success',
-            message: `${count}개의 JPG 파일을 저장했습니다.`,
-            detail: firstPath,
-          });
-        }}
-      />
+        {exportJpgOpen && (
+          <ExportJpgModal
+            open={true}
+            session={session}
+            docManagers={docManagersRef.current}
+            defaultStem={primarySource?.displayName ?? 'document.pdf'}
+            onClose={() => setExportJpgOpen(false)}
+            onDone={(count, firstPath) => {
+              setExportJpgOpen(false);
+              setNotification({
+                type: 'success',
+                message: `${count}개의 이미지 파일을 저장했습니다.`,
+                detail: firstPath,
+              });
+            }}
+          />
+        )}
 
-      <CompareModal
-        open={compareState.open}
-        session={session}
-        docManagers={docManagersRef.current}
-        initialFileBPath={compareState.initialFileB}
-        onClose={() => setCompareState({ open: false })}
-      />
+        {compareState.open && (
+          <CompareModal
+            open={true}
+            session={session}
+            docManagers={docManagersRef.current}
+            initialFileBPath={compareState.initialFileB}
+            onClose={() => setCompareState({ open: false })}
+          />
+        )}
+      </Suspense>
 
       {notification && (
         <Toast

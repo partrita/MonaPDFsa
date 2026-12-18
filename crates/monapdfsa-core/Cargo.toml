@@ -1,6 +1,6 @@
 [package]
 name = "monapdfsa-core"
-version = "0.3.0"
+version = "0.3.1"
 description = "Core PDF processing and structural redaction engine for MonaPDFsa"
 edition = "2021"
 

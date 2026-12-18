@@ -1,11 +1,26 @@
 import { invoke } from '@tauri-apps/api/core';
-import * as pdfjsLib from 'pdfjs-dist';
+import type * as PdfJsTypes from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { RedactionItem } from '../types/index';
 import { mediaBoxRectToViewportRect } from './coordMath';
 import { applyMosaicToCanvas } from './mosaicFilter';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+let pdfjsPromise: Promise<typeof PdfJsTypes> | null = null;
+
+async function loadPdfJs(): Promise<typeof PdfJsTypes> {
+  if (!pdfjsPromise) {
+    pdfjsPromise = import('pdfjs-dist')
+      .then((mod) => {
+        mod.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+        return mod;
+      })
+      .catch((err) => {
+        pdfjsPromise = null;
+        throw err;
+      });
+  }
+  return pdfjsPromise;
+}
 
 export interface PageDimensions {
   width: number;
@@ -17,15 +32,16 @@ export interface PageDimensions {
   scale: number;
   rotation: number;
   mediaBox: [number, number, number, number];
-  viewport: pdfjsLib.PageViewport;
+  viewport: PdfJsTypes.PageViewport;
 }
 
 export class PdfDocManager {
-  private pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
-  private currentRenderTask: pdfjsLib.RenderTask | null = null;
+  private pdfDoc: PdfJsTypes.PDFDocumentProxy | null = null;
+  private currentRenderTask: PdfJsTypes.RenderTask | null = null;
   private renderSeq = 0;
 
   async loadFromUint8Array(data: Uint8Array): Promise<number> {
+    const pdfjsLib = await loadPdfJs();
     const loadingTask = pdfjsLib.getDocument({
       data,
       cMapUrl: 'cmaps/',
@@ -39,7 +55,7 @@ export class PdfDocManager {
     return this.pdfDoc ? this.pdfDoc.numPages : 0;
   }
 
-  async getPage(pageNum: number): Promise<pdfjsLib.PDFPageProxy> {
+  async getPage(pageNum: number): Promise<PdfJsTypes.PDFPageProxy> {
     if (!this.pdfDoc) throw new Error('PDF 문서가 로드되지 않았습니다.');
     return await this.pdfDoc.getPage(pageNum);
   }

@@ -17,7 +17,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   setIsDark,
 }) => {
   return (
-    <header className="h-14 border-b border-gray-200 dark:border-gray-800 bg-white/80 dark:bg-gray-900/80 backdrop-blur-md flex items-center justify-between px-4 z-30 shrink-0 select-none">
+    <header className="h-14 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 flex items-center justify-between px-4 z-30 shrink-0 select-none">
       {/* Minimal Brand */}
       <div className="flex items-center pl-1">
       </div>

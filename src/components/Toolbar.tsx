@@ -108,13 +108,22 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const [popupPos, setPopupPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
 
   useEffect(() => {
-    if (!toolsOpen || !toolsBtnRef.current) return;
-    const rect = toolsBtnRef.current.getBoundingClientRect();
-    setPopupPos({
-      top: rect.bottom + 6,
-      left: Math.max(8, Math.min(rect.left, window.innerWidth - 360)),
-    });
+    if (!toolsOpen) return;
+    const handleResize = () => setToolsOpen(false);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
   }, [toolsOpen]);
+
+  const handleToggleTools = () => {
+    if (!toolsOpen && toolsBtnRef.current) {
+      const rect = toolsBtnRef.current.getBoundingClientRect();
+      setPopupPos({
+        top: rect.bottom + 6,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - 360)),
+      });
+    }
+    setToolsOpen((v) => !v);
+  };
 
   const menuItem = (
     label: string,
@@ -177,7 +186,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         <div className="relative shrink-0">
           <button
             ref={toolsBtnRef}
-            onClick={() => setToolsOpen((v) => !v)}
+            onClick={handleToggleTools}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-800 dark:text-gray-200 font-medium whitespace-nowrap"
             title="보안, 편집 및 최적화 도구"
           >

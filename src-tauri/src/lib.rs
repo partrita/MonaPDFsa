@@ -3,6 +3,7 @@ pub mod session;
 pub use monapdfsa_core::pdf;
 
 use std::sync::Mutex;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -28,6 +29,16 @@ pub fn run() {
                         .build(),
                 )?;
             }
+            // Safety fallback: reveal main window after 2000ms if frontend reveal did not run.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+                if let Some(win) = handle.get_webview_window("main") {
+                    if matches!(win.is_visible(), Ok(false)) {
+                        let _ = win.show();
+                    }
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())
